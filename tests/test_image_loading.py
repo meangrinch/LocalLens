@@ -24,7 +24,9 @@ def test_load_decodes_large_jpeg_at_reduced_size(tmp_path):
     # Largest power-of-two reduction that keeps both sides >= 100 is 1/4.
     assert decode_frames(jpeg, lambda w, h: 100)[0].size == (200, 100)
     assert decode_frames(jpeg, lambda w, h: 1000)[0].size == (800, 400)
-    assert decode_frames(png, lambda w, h: 100)[0].size == (800, 400)
+    # Non-JPEG stills are downscaled in worker threads to the target short edge.
+    assert decode_frames(png, lambda w, h: 100)[0].size == (200, 100)
+    assert decode_frames(png, lambda w, h: 1000)[0].size == (800, 400)
     # The minimum edge is chosen from the image's own size.
     assert decode_frames(jpeg, lambda w, h: h // 2)[0].size == (400, 200)
 

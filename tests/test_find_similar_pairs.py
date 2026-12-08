@@ -138,3 +138,64 @@ def test_new_files_are_compared_when_saving_their_embeddings_fails(
     )
 
     assert [(a, b) for _, a, b in pairs] == [tuple(paths)]
+
+
+def test_modified_file_is_reembedded_and_progress_is_reported(tmp_path, monkeypatch):
+    import uuid
+
+    from index_store import IndexStore, build_media_record, write_media_embeddings
+
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    a = str(folder / "a.png")
+    b = str(folder / "b.png")
+    Image.new("RGB", (4, 4), "red").save(a)
+    Image.new("RGB", (4, 4), "blue").save(b)
+
+    db_path = str(tmp_path / "db")
+    store = IndexStore(db_path)
+    store.upsert_folder(str(folder))
+    recs = [build_media_record(a, str(folder)), build_media_record(b, str(folder))]
+    store.upsert_media_records(recs)
+
+    client = chromadb.EphemeralClient()
+    collection = client.create_collection(
+        f"t-{uuid.uuid4().hex}", metadata={"hnsw:space": "cosine"}
+    )
+    # Initially orthogonal (not duplicates).
+    write_media_embeddings(collection, recs, unit([1, 0], [0, 1]), [a, b])
+
+    # Modify b.png on disk so its size/mtime change and it now matches a.png.
+    Image.new("RGB", (8, 8), "red").save(b)
+
+    embedded_paths = []
+
+    def fake_compute(image_paths, **kwargs):
+        embedded_paths.extend(image_paths)
+        cb = kwargs.get("progress_callback")
+        if cb:
+            cb("embedding", completed=len(image_paths), total=len(image_paths))
+        return unit([1, 0]), list(image_paths)
+
+    monkeypatch.setattr(find_duplicates, "compute_embeddings", fake_compute)
+    monkeypatch.setattr(client, "get_collection", lambda name="images": collection)
+
+    stages = []
+    pairs = find_duplicates_in_folder(
+        str(folder),
+        0.9,
+        16,
+        1024,
+        MagicMock(),
+        None,
+        client,
+        db_path,
+        "cpu",
+        progress_callback=lambda stage, **kw: stages.append((stage, kw)),
+    )
+
+    assert embedded_paths == [b]
+    assert [(p1, p2) for _, p1, p2 in pairs] == [(a, b)]
+    stage_names = [s for s, _ in stages]
+    assert "scanning" in stage_names
+    assert "comparing" in stage_names

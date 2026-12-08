@@ -24,53 +24,51 @@ if sys.platform == "win32":
     _ProactorBasePipeTransport._call_connection_lost = _safe_connection_lost
 
 import base64
-import functools
+import contextlib
+import gc
 import html
 import io
 import os
-import time
+import subprocess
+import threading
 from pathlib import Path
 
 import chromadb
-import cv2
 import gradio as gr
-import numpy as np
 import torch
-import torch.nn.functional as F
-from gradio.data_classes import FileData
 from PIL import Image
 
 from build_db import db_add_folders, db_delete_folder, db_update_indexed_folders
 from device import get_best_device, get_best_dtype
-from find_duplicates import (
-    filter_gallery_items,
-    filter_resolved_pairs,
-    find_duplicates_in_folder,
-    find_duplicates_in_folders,
+from duplicate_ui import (
+    DB_ROOT,
+    empty_duplicate_results,
+    handle_duplicate_nav,
+    handle_find_duplicates,
+    handle_toggle_dismissed,
+    handle_trash_duplicate,
+    render_duplicate_pair_view,
+    with_duplicate_gallery,
 )
+from find_duplicates import filter_gallery_items
 from index_store import (
-    DismissedPairs,
     IndexStore,
-    get_media_file_info,
-    is_path_under_folder,
-    media_type_for_path,
     migrate_legacy_db,
     open_images_collection,
-    path_and_caption_from_result,
-    query_filter_for_folder,
-    relative_caption,
     reveal_in_file_manager,
     trash_and_delete_indexed_media,
 )
 from model_utils import (
-    N_FRAMES,
     SOFT_TOKEN_CHOICES,
-    image_features,
+    decode_frames,
     load_model_and_processor,
-    preprocess_images_cpu,
     probe_batch_size,
     supports_soft_tokens,
-    text_features,
+)
+from search import (
+    DEFAULT_COMBINED_IMAGE_WEIGHT,
+    random_search,
+    search,
 )
 
 __version__ = "1.8.1"
@@ -89,7 +87,7 @@ INITIAL_N_RESULTS = 50  # Number of results to fetch from ChromaDB before filter
 
 FALLBACK_SIGLIP_THRESHOLD = -8.0
 FALLBACK_TEXT_COSINE_THRESHOLD = 0.0
-FALLBACK_COMBINED_THRESHOLD = 0.45
+FALLBACK_COMBINED_THRESHOLD = 0.55
 FALLBACK_IMAGE_ONLY_THRESHOLD = 0.70
 FALLBACK_DUPLICATE_THRESHOLD = 0.97
 MODEL_CONFIDENCE_DEFAULTS = {
@@ -130,24 +128,23 @@ MODEL_CONFIDENCE_DEFAULTS = {
     },
     "google/siglip2-so400m-patch14-384": {
         "text_thresh": -8.0,
-        "combined_thresh": 0.50,
+        "combined_thresh": 0.60,
         "image_only_thresh": 0.85,
         "duplicate_thresh": 0.97,
     },
     "google/siglip2-so400m-patch16-512": {
         "text_thresh": -8.0,
-        "combined_thresh": 0.50,
+        "combined_thresh": 0.60,
         "image_only_thresh": 0.85,
         "duplicate_thresh": 0.97,
     },
     "google/siglip2-base-patch16-224": {
         "text_thresh": -8.0,
-        "combined_thresh": 0.50,
+        "combined_thresh": 0.60,
         "image_only_thresh": 0.85,
         "duplicate_thresh": 0.97,
     },
 }
-DB_ROOT = "img_db"
 # Upper bound; probe_batch_size lowers it when the model's batches won't fit in VRAM.
 DEFAULT_BATCH_SIZE = 16
 # EmbeddingGemma 2 on CUDA keeps getting faster past the default (measured up to 64):
@@ -157,36 +154,24 @@ SOFT_TOKEN_MAX_BATCH_SIZE = 64
 device = get_best_device()
 dtype = get_best_dtype(device)
 
-# OpenCV FourCC tags of codecs browsers decode in mp4/mov/webm. HEVC plays in
-# Chromium on Windows and macOS but not in Firefox.
-BROWSER_VIDEO_CODECS = {"h264", "avc1", "hevc", "hvc1", "hev1", "vp80", "vp90", "av01"}
-BROWSER_VIDEO_CONTAINERS = {".mp4", ".mov", ".webm"}
+_cancel_indexing_event = threading.Event()
 
 
-def is_browser_playable(path: str) -> bool:
-    if os.path.splitext(path)[1].lower() not in BROWSER_VIDEO_CONTAINERS:
-        return False
-    cap = cv2.VideoCapture(path)
-    fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
-    cap.release()
-    return (
-        fourcc.to_bytes(4, "little").decode("latin-1").lower() in BROWSER_VIDEO_CODECS
+def release_device_memory(target_device: torch.device | str) -> None:
+    """Reclaims Python references and GPU allocator cache between model loads."""
+    gc.collect()
+    dev_type = (
+        target_device.type if hasattr(target_device, "type") else str(target_device)
     )
-
-
-_gradio_format_video = gr.Video._format_video
-
-
-def _format_preview_video(self, path):
-    if path is not None and is_browser_playable(str(path)):
-        return FileData(path=str(path))
-    return _gradio_format_video(self, path)
-
-
-# gr.Video re-encodes HEVC and anything in .mov into its cache on every render. Patched
-# on the class because Gradio rebuilds components for each update; it replaces a
-# private method, so if Gradio renames it every such video is converted again.
-gr.Video._format_video = _format_preview_video
+    if dev_type == "cuda":
+        with contextlib.suppress(Exception):
+            torch.cuda.empty_cache()
+    elif dev_type == "xpu" and hasattr(torch, "xpu"):
+        with contextlib.suppress(Exception):
+            torch.xpu.empty_cache()
+    elif dev_type == "mps" and hasattr(torch, "mps"):
+        with contextlib.suppress(Exception):
+            torch.mps.empty_cache()
 
 
 def get_simplified_model_identifier(model_path_str: str) -> str:
@@ -236,6 +221,39 @@ def generate_db_path_for_model(
     if soft_tokens and soft_tokens != DEFAULT_SOFT_TOKENS:
         simplified_id += f"_{soft_tokens}"
     return os.path.join(DB_ROOT, simplified_id)
+
+
+def normalize_folder_input(raw_path: str | None) -> str:
+    """Strips whitespace and surrounding quotes (e.g. from Windows 'Copy as path')."""
+    if not raw_path:
+        return ""
+    return raw_path.strip().strip('"').strip("'").strip()
+
+
+def browse_for_folder():
+    """Opens a native OS folder picker in a subprocess to stay thread-safe."""
+    script = (
+        "import tkinter as tk; from tkinter import filedialog; "
+        "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); "
+        "path = filedialog.askdirectory(title='Select Folder to Index'); "
+        "root.destroy(); print(path or '')"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        selected = result.stdout.strip()
+        if selected:
+            return os.path.normpath(selected)
+        if result.returncode != 0:
+            gr.Warning("Folder picker is unavailable in this environment.")
+    except Exception as e:
+        print(f"Error opening folder picker: {e}")
+        gr.Warning("Could not open the folder picker.")
+    return gr.skip()
 
 
 def read_indexed_folders(db_path: str) -> list[str]:
@@ -295,7 +313,7 @@ def load_and_switch_model_db(
         None,
         None,
         None,
-        "",
+        [],
         None,
         None,
         None,
@@ -304,6 +322,8 @@ def load_and_switch_model_db(
         None,
         gr.Dropdown(interactive=False),
     )
+
+    release_device_memory(device)
 
     if not selected_model_path:
         yield (
@@ -314,7 +334,7 @@ def load_and_switch_model_db(
             None,
             None,
             None,
-            "",
+            [],
             text_threshold_slider(FALLBACK_SIGLIP_THRESHOLD, visible=False),
             FALLBACK_COMBINED_THRESHOLD,
             FALLBACK_IMAGE_ONLY_THRESHOLD,
@@ -332,8 +352,8 @@ def load_and_switch_model_db(
     ui_image_only_thresh_to_set = FALLBACK_IMAGE_ONLY_THRESHOLD
     ui_duplicate_thresh_to_set = FALLBACK_DUPLICATE_THRESHOLD
     ui_batch_size_to_set = DEFAULT_BATCH_SIZE
-    # Provisional until the model loads and shows whether soft tokens apply.
-    new_db_path = generate_db_path_for_model(selected_model_path, soft_tokens)
+    # Avoid baking stale soft_tokens into the path before confirming the model supports them.
+    new_db_path = generate_db_path_for_model(selected_model_path)
     try:
         progress(0.1, desc="Loading model...")
         new_model, new_processor = load_model_and_processor(
@@ -417,7 +437,7 @@ def load_and_switch_model_db(
             new_logit_scale_exp_val,
             new_logit_bias_val,
             new_chroma_client,
-            "\n".join(current_indexed_folders),
+            current_indexed_folders,
             text_threshold_slider(ui_siglip_thresh_to_set, has_logits),
             ui_combined_thresh_to_set,
             ui_image_only_thresh_to_set,
@@ -440,14 +460,14 @@ def load_and_switch_model_db(
             None,
             None,
             None,
-            "\n".join(current_indexed_folders_on_error),
+            current_indexed_folders_on_error,
             text_threshold_slider(FALLBACK_SIGLIP_THRESHOLD, visible=False),
             FALLBACK_COMBINED_THRESHOLD,
             FALLBACK_IMAGE_ONLY_THRESHOLD,
             gr.Dropdown(interactive=True),
             DEFAULT_BATCH_SIZE,
             FALLBACK_DUPLICATE_THRESHOLD,
-            gr.Dropdown(interactive=True),
+            gr.Dropdown(visible=False, interactive=True),
         )
 
 
@@ -493,9 +513,18 @@ def make_index_progress_callback(progress):
             progress(prog_fraction, desc=desc_str)
         elif status == "all_batches_done":
             total_added = kwargs.get("total_successfully_added", 0)
-            progress(1, desc=f"Successfully processed {total_added} images.")
+            cancelled = kwargs.get("cancelled", False)
+            if cancelled:
+                progress(1, desc=f"Cancelled after processing {total_added} images.")
+            else:
+                progress(1, desc=f"Successfully processed {total_added} images.")
 
     return callback
+
+
+def handle_cancel_indexing():
+    _cancel_indexing_event.set()
+    return gr.Button(value="Cancelling...", interactive=False)
 
 
 def handle_update_sync_button_click(
@@ -506,6 +535,7 @@ def handle_update_sync_button_click(
     active_chroma_client_state_val,
     batch_size_ui: int,
     progress=gr.Progress(track_tqdm=True),
+    cancel_event: threading.Event | None = None,
 ):
     if not current_model_path or not current_db_path:
         gr.Warning("No active model or DB path. Please select a model first.")
@@ -523,7 +553,7 @@ def handle_update_sync_button_click(
     progress(0, desc="Starting DB update...")
 
     try:
-        added, removed = db_update_indexed_folders(
+        added, removed, skipped, cancelled = db_update_indexed_folders(
             db_path_str=current_db_path,
             collection_obj=active_chroma_client_state_val.get_collection("images"),
             model_obj=active_model_state_val,
@@ -531,12 +561,22 @@ def handle_update_sync_button_click(
             device=device,
             batch_size=batch_size_ui,
             progress_callback=make_index_progress_callback(progress),
+            cancel_event=cancel_event,
         )
-        if added or removed:
-            gr.Info(f"Sync complete: {added} added or updated, {removed} removed.")
+        skipped_part = f", {skipped} skipped" if skipped else ""
+        if cancelled:
+            gr.Info(
+                f"Sync cancelled: {added} added or updated, {removed} removed{skipped_part}."
+            )
+            progress(1, desc="DB update cancelled.")
+        elif added or removed or skipped:
+            gr.Info(
+                f"Sync complete: {added} added or updated, {removed} removed{skipped_part}."
+            )
+            progress(1, desc="DB updated.")
         else:
             gr.Info("Sync complete: database is already up to date.")
-        progress(1, desc="DB updated.")
+            progress(1, desc="DB updated.")
 
     except Exception as e:
         print(f"Error updating DB directly: {e}")
@@ -556,34 +596,59 @@ def handle_add_folder_button_click(
     active_chroma_client_state_val,
     batch_size_ui: int,
     progress=gr.Progress(),
-):
-    new_folder_stripped = new_folder_to_add.strip() if new_folder_to_add else ""
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[str], str]:
+    new_folder_stripped = normalize_folder_input(new_folder_to_add)
 
     if not new_folder_stripped:
         gr.Warning("Folder path cannot be empty.")
-        return "\n".join(read_indexed_folders(current_db_path))
+        return read_indexed_folders(current_db_path), new_folder_to_add or ""
 
     if not current_model_path or not current_db_path:
         gr.Warning("No active model or DB path. Please select a model first.")
-        return "\n".join(read_indexed_folders(current_db_path))
+        return read_indexed_folders(current_db_path), new_folder_to_add or ""
+
+    if (
+        not active_model_state_val
+        or not active_processor_state_val
+        or not active_chroma_client_state_val
+    ):
+        gr.Warning(
+            "Model components (model, processor, or DB client) not loaded. Please re-select a model."
+        )
+        return read_indexed_folders(current_db_path), new_folder_to_add or ""
 
     if not os.path.isdir(new_folder_stripped):
         print(f"Folder not found on disk: {os.path.abspath(new_folder_stripped)}")
         gr.Warning(f"Folder not found: {new_folder_stripped}")
-        return "\n".join(read_indexed_folders(current_db_path))
+        return read_indexed_folders(current_db_path), new_folder_to_add or ""
 
     index_progress = make_index_progress_callback(progress)
+    folder_name = os.path.basename(new_folder_stripped) or new_folder_stripped
 
     def update_gradio_progress(status, **kwargs):
         if status == "add_folder_completed":
             duration = kwargs.get("duration_seconds", 0)
-            gr.Info(
-                f"Folder '{os.path.basename(new_folder_stripped)}' processed in {duration:.2f}s."
-            )
-            progress(1, desc=f"Add folder completed in {duration:.2f}s.")
+            added = kwargs.get("total_successfully_added", 0)
+            skipped = kwargs.get("total_skipped", 0)
+            cancelled = kwargs.get("cancelled", False)
+            skipped_part = f", {skipped} skipped" if skipped else ""
+            if cancelled:
+                gr.Info(
+                    f"Indexing '{folder_name}' cancelled after {duration:.2f}s "
+                    f"({added} added/updated{skipped_part})."
+                )
+                progress(1, desc="Add folder cancelled.")
+            else:
+                gr.Info(
+                    f"Folder '{folder_name}' processed in {duration:.2f}s "
+                    f"({added} added/updated{skipped_part})."
+                )
+                progress(1, desc=f"Add folder completed in {duration:.2f}s.")
         else:
             index_progress(status, **kwargs)
 
+    succeeded = False
     try:
         db_add_folders(
             folders_to_process=[new_folder_stripped],
@@ -594,18 +659,19 @@ def handle_add_folder_button_click(
             device=device,
             batch_size=batch_size_ui,
             progress_callback=update_gradio_progress,
+            cancel_event=cancel_event,
         )
-
+        succeeded = True
     except Exception as e:
         print(f"Error adding folder: {e}")
         gr.Warning(
-            f"Failed to add folder '{os.path.basename(new_folder_stripped)}': {e}",
+            f"Failed to add folder '{folder_name}': {e}",
             title="Error",
         )
         progress(1, desc="Error adding folder.")
 
     current_indexed_folders = read_indexed_folders(current_db_path)
-    return "\n".join(current_indexed_folders)
+    return current_indexed_folders, ("" if succeeded else new_folder_to_add or "")
 
 
 def handle_delete_folder_button_click(
@@ -613,20 +679,20 @@ def handle_delete_folder_button_click(
     current_db_path: str,
     active_chroma_client_state_val,
     progress=gr.Progress(track_tqdm=True),
-):
+) -> list[str]:
     folder_to_delete_stripped = folder_to_delete.strip() if folder_to_delete else ""
 
     if not folder_to_delete_stripped:
         gr.Warning("No folder selected. Choose an indexed folder to delete.")
-        return "\n".join(read_indexed_folders(current_db_path))
+        return read_indexed_folders(current_db_path)
 
     if not current_db_path:
         gr.Warning("No active model or DB path. Please select a model first.")
-        return "\n".join(read_indexed_folders(current_db_path))
+        return read_indexed_folders(current_db_path)
 
     if not active_chroma_client_state_val:
         gr.Warning("ChromaDB client not loaded. Please re-select a model.")
-        return "\n".join(read_indexed_folders(current_db_path))
+        return read_indexed_folders(current_db_path)
 
     progress(0, desc="Deleting folder from DB...")
 
@@ -654,8 +720,7 @@ def handle_delete_folder_button_click(
         )
         progress(1, desc="Error.")
 
-    current_indexed_folders = read_indexed_folders(current_db_path)
-    return "\n".join(current_indexed_folders)
+    return read_indexed_folders(current_db_path)
 
 
 def render_index_summary(db_path: str | None):
@@ -677,933 +742,15 @@ def render_index_summary(db_path: str | None):
 NO_FOLDER_CHOICE = ("None", "")
 
 
-def parse_indexed_folders_text(indexed_folders_text: str) -> list[str]:
-    return [
-        f.strip()
-        for f in (indexed_folders_text or "").split("\n")
-        if f.strip() and os.path.sep in f.strip()
-    ]
-
-
-def folder_dropdown_with_all(indexed_folders_text: str):
-    folders = parse_indexed_folders_text(indexed_folders_text)
+def folder_dropdown_with_all(indexed_folders: list[str]):
+    folders = list(indexed_folders or [])
     if not folders:
         return gr.Dropdown(choices=[], value=None)
     return gr.Dropdown(choices=["All", *folders], value="All")
 
 
-def filter_gallery_by_active_folder(gallery_images: list, active_folder: str) -> list:
-    if not active_folder or active_folder == "All":
-        return gallery_images
-    return [
-        (path, caption)
-        for path, caption in gallery_images
-        if is_path_under_folder(path, active_folder)
-    ]
-
-
-def get_relative_caption(abs_path: str, indexed_folders_text: str) -> str:
-    """Returns the path relative to the indexed parent folder."""
-    if not abs_path:
-        return ""
-    if not indexed_folders_text:
-        return abs_path
-
-    folders = [f.strip() for f in indexed_folders_text.split("\n") if f.strip()]
-    folders.sort(key=len, reverse=True)
-
-    for folder in folders:
-        if is_path_under_folder(abs_path, folder):
-            return relative_caption(abs_path, folder)
-    return abs_path
-
-
-def preview_updates(path: str, exists: bool) -> tuple[dict, dict]:
-    """(image, video) preview updates showing the file in the matching component."""
-    is_video = exists and media_type_for_path(path) == "video"
-    shown = path if exists else None
-    return (
-        gr.update(value=None if is_video else shown, visible=not is_video),
-        gr.update(value=shown if is_video else None, visible=is_video),
-    )
-
-
-def render_duplicate_pair_view(
-    pairs: list,
-    current_idx: int,
-    indexed_folders_text: str,
-):
-    """Generates UI updates for the side-by-side duplicate reviewer."""
-    if not pairs or current_idx < 0 or current_idx >= len(pairs):
-        return (
-            gr.Column(visible=False),
-            0,
-            "No duplicate pairs to review",
-            gr.update(value=None, visible=True),
-            "",
-            gr.update(value=None, visible=True),
-            "",
-            gr.Button(value="Move to Recycle Bin", interactive=False),
-            gr.Button(value="Move to Recycle Bin", interactive=False),
-            gr.Button(interactive=False),
-            gr.Button(interactive=False),
-            gr.update(value=None, visible=False),
-            gr.update(value=None, visible=False),
-            gr.Button(value="Not Duplicates", interactive=False),
-        )
-
-    sim, path_a, path_b = pairs[current_idx]
-    folders = (
-        parse_indexed_folders_text(indexed_folders_text) if indexed_folders_text else []
-    )
-    info_a = get_media_file_info(path_a, base_folders=folders)
-    info_b = get_media_file_info(path_b, base_folders=folders)
-
-    status_text = (
-        f"**Duplicate Pair {current_idx + 1} of {len(pairs)}** &nbsp;&bull;&nbsp; "
-        f"**{sim * 100:.1f}%** Similarity"
-    )
-
-    def format_card_html(info: dict) -> str:
-        if not info.get("exists"):
-            missing_path = html.escape(str(info.get("path", "")))
-            return (
-                f"<div class='dup-info-card'>"
-                f"  <div class='dup-info-caption' style='color: var(--body-text-color-subdued, #888);'>File Missing or Removed</div>"
-                f"  <div class='dup-info-path' title='{missing_path}'>{missing_path}</div>"
-                f"</div>"
-            )
-
-        caption = html.escape(str(info.get("caption", "")))
-        full_path = html.escape(str(info.get("path", "")))
-        dim_str = html.escape(str(info.get("dim_str", "Unknown")))
-        size_str = html.escape(str(info.get("size_str", "0 B")))
-        mtime_str = html.escape(str(info.get("mtime_str", "Unknown")))
-
-        return (
-            f"<div class='dup-info-card'>"
-            f"  <div class='dup-info-caption' title='{full_path}'>{caption}</div>"
-            f"  <div class='dup-info-grid'>"
-            f"    <div class='dup-info-row'>"
-            f"      <span class='dup-info-label'>Resolution</span>"
-            f"      <span class='dup-info-val'>{dim_str}</span>"
-            f"    </div>"
-            f"    <div class='dup-info-row'>"
-            f"      <span class='dup-info-label'>File Size</span>"
-            f"      <span class='dup-info-val'>{size_str}</span>"
-            f"    </div>"
-            f"    <div class='dup-info-row'>"
-            f"      <span class='dup-info-label'>Modified</span>"
-            f"      <span class='dup-info-val'>{mtime_str}</span>"
-            f"    </div>"
-            f"    <div class='dup-info-row'>"
-            f"      <span class='dup-info-label'>Location</span>"
-            f"      <span class='dup-info-val dup-info-path' title='{full_path}'>{full_path}</span>"
-            f"    </div>"
-            f"  </div>"
-            f"</div>"
-        )
-
-    info_a_html = format_card_html(info_a)
-    info_b_html = format_card_html(info_b)
-
-    can_trash_a = info_a["exists"]
-    can_trash_b = info_b["exists"]
-
-    label_a = "Move to Recycle Bin" if can_trash_a else "Remove Record"
-    label_b = "Move to Recycle Bin" if can_trash_b else "Remove Record"
-
-    has_prev = current_idx > 0
-    has_next = current_idx < len(pairs) - 1
-    dismissed = DismissedPairs(DB_ROOT).is_dismissed(path_a, path_b)
-    dismiss_label = "Restore Pair" if dismissed else "Not Duplicates"
-    image_a, video_a = preview_updates(path_a, can_trash_a)
-    image_b, video_b = preview_updates(path_b, can_trash_b)
-
-    return (
-        gr.Column(visible=True),
-        current_idx,
-        status_text,
-        image_a,
-        info_a_html,
-        image_b,
-        info_b_html,
-        gr.Button(value=label_a, interactive=True),
-        gr.Button(value=label_b, interactive=True),
-        gr.Button(interactive=has_prev),
-        gr.Button(interactive=has_next),
-        video_a,
-        video_b,
-        gr.Button(value=dismiss_label, interactive=True),
-    )
-
-
-def handle_duplicate_nav(
-    step: int,
-    current_idx: int,
-    pairs: list,
-    indexed_folders_text: str,
-):
-    """Navigate backward or forward through duplicate pairs."""
-    if not pairs:
-        new_idx = 0
-    else:
-        new_idx = max(0, min(len(pairs) - 1, current_idx + step))
-    return render_duplicate_pair_view(pairs, new_idx, indexed_folders_text)
-
-
-def handle_trash_duplicate(
-    target_side: str,
-    current_idx: int,
-    pairs: list,
-    gallery_images: list,
-    current_db_path: str,
-    chroma_client,
-    indexed_folders_text: str,
-):
-    """Trashes the selected image from a duplicate pair and updates the reviewer."""
-    if not pairs or current_idx < 0 or current_idx >= len(pairs):
-        return (
-            gallery_images,
-            pairs,
-            gr.Tabs(selected="tab_search", elem_classes=["hide-tabs-nav"]),
-            *render_duplicate_pair_view([], 0, indexed_folders_text),
-        )
-
-    _sim, path_a, path_b = pairs[current_idx]
-    folders = (
-        parse_indexed_folders_text(indexed_folders_text) if indexed_folders_text else []
-    )
-    info_a = get_media_file_info(path_a, base_folders=folders)
-    info_b = get_media_file_info(path_b, base_folders=folders)
-
-    if target_side == "left":
-        target_path = path_a
-        target_info = info_a
-    elif target_side == "right":
-        target_path = path_b
-        target_info = info_b
-    else:
-        return (
-            gallery_images,
-            pairs,
-            gr.Tabs(selected="tab_duplicates", elem_classes=["show-tabs-nav"]),
-            *render_duplicate_pair_view(pairs, current_idx, indexed_folders_text),
-        )
-
-    collection = None
-    if chroma_client:
-        try:
-            collection = chroma_client.get_collection("images")
-        except Exception as e:
-            print(f"Error accessing collection: {e}")
-
-    file_existed = target_info.get("exists", False)
-    success = trash_and_delete_indexed_media(target_path, current_db_path, collection)
-    if success:
-        if not file_existed:
-            file_name = os.path.basename(target_path)
-            gr.Info(f"Removed missing record '{file_name}' from index.")
-    else:
-        gr.Warning(
-            f"Could not trash '{target_path}'. File may be locked by another process or permission denied."
-        )
-        return (
-            gallery_images,
-            pairs,
-            gr.Tabs(selected="tab_duplicates", elem_classes=["show-tabs-nav"]),
-            *render_duplicate_pair_view(pairs, current_idx, indexed_folders_text),
-        )
-
-    remaining_pairs = filter_resolved_pairs(pairs, target_path)
-    updated_gallery = filter_gallery_items(gallery_images, target_path)
-    return review_remaining_pairs(
-        updated_gallery, remaining_pairs, current_idx, indexed_folders_text
-    )
-
-
-def review_remaining_pairs(
-    gallery_images: list, pairs: list, current_idx: int, indexed_folders_text: str
-):
-    """Shows the pair now at current_idx, or returns to search once none are left."""
-    new_idx = max(0, min(len(pairs) - 1, current_idx)) if pairs else 0
-    if not pairs:
-        gr.Info("All duplicate pairs have been resolved.")
-        selected_tabs = gr.Tabs(selected="tab_search", elem_classes=["hide-tabs-nav"])
-    else:
-        selected_tabs = gr.Tabs(
-            selected="tab_duplicates", elem_classes=["show-tabs-nav"]
-        )
-    return (
-        gallery_images,
-        pairs,
-        selected_tabs,
-        *render_duplicate_pair_view(pairs, new_idx, indexed_folders_text),
-    )
-
-
-def handle_toggle_dismissed(
-    current_idx: int,
-    pairs: list,
-    gallery_images: list,
-    indexed_folders_text: str,
-    show_dismissed: bool,
-    max_gallery_items: int,
-):
-    """Marks the current pair as not duplicates, or restores a dismissed one."""
-    _, path_a, path_b = pairs[current_idx]
-    store = DismissedPairs(DB_ROOT)
-    if store.is_dismissed(path_a, path_b):
-        store.restore(path_a, path_b)
-    else:
-        store.dismiss(path_a, path_b)
-        if not show_dismissed:
-            pairs = pairs[:current_idx] + pairs[current_idx + 1 :]
-            gallery_images = duplicate_gallery_items(pairs, indexed_folders_text)[
-                : int(max_gallery_items)
-            ]
-    return review_remaining_pairs(
-        gallery_images, pairs, current_idx, indexed_folders_text
-    )
-
-
-def duplicate_gallery_items(
-    pairs: list, indexed_folders_text: str
-) -> list[tuple[str, str]]:
-    """Both files of each pair, in pair order, for the results gallery."""
-    gallery_images = []
-    for _, path1, path2 in pairs:
-        for path in (path1, path2):
-            if os.path.exists(path):
-                gallery_images.append(
-                    (path, get_relative_caption(path, indexed_folders_text))
-                )
-            else:
-                print(f"Missing: {path}")
-    return gallery_images
-
-
-def empty_duplicate_results():
-    return (
-        [],
-        [],
-        gr.Tabs(selected="tab_search", elem_classes=["hide-tabs-nav"]),
-        *render_duplicate_pair_view([], 0, ""),
-    )
-
-
-def handle_find_duplicates(
-    duplicate_folder_path: str,
-    duplicate_threshold: float,
-    current_model_path: str,
-    current_db_path: str,
-    active_model_state_val,
-    active_processor_state_val,
-    active_chroma_client_state_val,
-    batch_size_ui: int,
-    verbose_ui: bool,
-    initial_n_results_ui: int,
-    indexed_folders_text: str,
-    show_dismissed: bool,
-    progress=gr.Progress(track_tqdm=True),
-):
-    """Finds duplicate images in a folder using the active model and ChromaDB."""
-    if not duplicate_folder_path:
-        gr.Warning("Please select a folder from the indexed folders.")
-        return empty_duplicate_results()
-
-    if not current_model_path or not current_db_path:
-        gr.Warning("No active model or DB path. Please select a model first.")
-        return empty_duplicate_results()
-
-    if (
-        not active_model_state_val
-        or not active_processor_state_val
-        or not active_chroma_client_state_val
-    ):
-        gr.Warning(
-            "Model components (model, processor, or DB client) not loaded. Please re-select a model."
-        )
-        return empty_duplicate_results()
-
-    scan_all_folders = duplicate_folder_path == "All"
-    if scan_all_folders:
-        duplicate_folders = parse_indexed_folders_text(indexed_folders_text)
-        missing_folders = [
-            folder for folder in duplicate_folders if not os.path.isdir(folder)
-        ]
-        duplicate_folders = [
-            folder for folder in duplicate_folders if os.path.isdir(folder)
-        ]
-        if not duplicate_folders:
-            gr.Warning("No indexed folders are available to scan.")
-            return empty_duplicate_results()
-        if missing_folders:
-            print(
-                "Skipping missing indexed folders: "
-                + ", ".join(os.path.abspath(folder) for folder in missing_folders)
-            )
-            gr.Warning(f"Skipping {len(missing_folders)} missing indexed folder(s).")
-    elif not os.path.isdir(duplicate_folder_path):
-        print(f"Folder not found on disk: {os.path.abspath(duplicate_folder_path)}")
-        gr.Warning(f"Folder not found: {duplicate_folder_path}")
-        return empty_duplicate_results()
-    else:
-        duplicate_folders = [duplicate_folder_path]
-
-    start_time = time.time()
-    print(f"Processing duplicate search: {duplicate_folder_path}")
-    print("Search Mode: DUPLICATES")
-
-    try:
-        if scan_all_folders:
-            pairs = find_duplicates_in_folders(
-                folder_paths=duplicate_folders,
-                threshold=duplicate_threshold,
-                batch_size=batch_size_ui,
-                block_size=1024,
-                active_model=active_model_state_val,
-                active_processor=active_processor_state_val,
-                active_chroma_client=active_chroma_client_state_val,
-                db_path=current_db_path,
-                device=device,
-            )
-        else:
-            pairs = find_duplicates_in_folder(
-                folder_path=duplicate_folder_path,
-                threshold=duplicate_threshold,
-                batch_size=batch_size_ui,
-                block_size=1024,
-                active_model=active_model_state_val,
-                active_processor=active_processor_state_val,
-                active_chroma_client=active_chroma_client_state_val,
-                db_path=current_db_path,
-                device=device,
-            )
-
-        hidden_count = 0
-        if not show_dismissed:
-            shown_pairs = DismissedPairs(DB_ROOT).undismissed(pairs)
-            hidden_count = len(pairs) - len(shown_pairs)
-            pairs = shown_pairs
-
-        gallery_images = duplicate_gallery_items(pairs, indexed_folders_text)
-        total_images_found = len(gallery_images)
-        gallery_images = gallery_images[:initial_n_results_ui]
-        images_displayed = len(gallery_images)
-        if hidden_count:
-            gr.Info(f"Hid {hidden_count} pair(s) marked as not duplicates.")
-
-        if not pairs:
-            gr.Info("No duplicate or near-duplicate pairs found.")
-        else:
-            if total_images_found > initial_n_results_ui:
-                gr.Info(
-                    f"Found {len(pairs)} duplicate pairs ({total_images_found} images). "
-                    f"Showing {images_displayed} images."
-                )
-            else:
-                gr.Info(
-                    f"Found {len(pairs)} duplicate pairs. Showing {images_displayed} images in gallery."
-                )
-            if verbose_ui:
-                print(f"Found {len(pairs)} pairs:")
-                for sim, p1, p2 in pairs:
-                    print(f"{sim:.6f}\t{p1}\t{p2}")
-
-        print(f"Returning {len(pairs)} duplicate pairs.")
-        end_time = time.time()
-        print(f"Search completed in {(end_time - start_time):.2f}s")
-        view_updates = render_duplicate_pair_view(pairs, 0, indexed_folders_text)
-        if not pairs:
-            selected_tabs = gr.Tabs(
-                selected="tab_search", elem_classes=["hide-tabs-nav"]
-            )
-        else:
-            selected_tabs = gr.Tabs(
-                selected="tab_search", elem_classes=["show-tabs-nav"]
-            )
-        return (
-            gallery_images,
-            pairs,
-            selected_tabs,
-            *view_updates,
-        )
-
-    except Exception as e:
-        print(f"Error finding duplicates: {e}")
-        gr.Warning(f"Failed to find duplicates: {e}", title="Error")
-        progress(1, desc="Error.")
-        end_time = time.time()
-        print(f"Search completed in {(end_time - start_time):.2f}s")
-        return empty_duplicate_results()
-
-
-def unique_by_path(items: list[tuple]) -> list[tuple]:
-    """Keeps the first (best-scoring) item per file path; videos match per frame."""
-    seen = set()
-    return [item for item in items if not (item[0] in seen or seen.add(item[0]))]
-
-
-def query_files(collection, n_files: int, **query_kwargs) -> dict:
-    """Single-embedding Chroma query returning the records of the n_files nearest files.
-
-    Files store up to N_FRAMES records, so fetching that many per file always reaches
-    n_files distinct files when the index has them.
-    """
-    results = collection.query(n_results=n_files * N_FRAMES, **query_kwargs)
-    documents = results["documents"][0]
-    nearest = set(list(dict.fromkeys(documents))[:n_files])
-    keep = [i for i, doc in enumerate(documents) if doc in nearest]
-    return {
-        key: [[results[key][0][i] for i in keep]]
-        for key in ("ids", "documents", "embeddings", "metadatas", "distances")
-        if results.get(key) is not None
-    }
-
-
-def caption_with_score(caption: str, score: float, show: bool) -> str:
-    """Appends the score a search mode thresholds on, so captions match the sliders."""
-    return f"{caption} · {score:.3f}" if show else caption
-
-
-def search(
-    query: str,
-    query_image_pil,
-    initial_n_results_ui: int,
-    logit_thresh_ui: float,
-    image_only_cosine_thresh_ui: float,
-    combined_cosine_thresh_ui: float,
-    current_model,
-    current_processor,
-    current_logit_scale_exp_val: float,
-    current_logit_bias_val: float,
-    current_chroma_client,
-    current_db_path: str,
-    verbose_ui: bool,
-    active_folder: str = "All",
-    show_scores: bool = False,
-):
-    start_time = time.time()
-    text_query_present = bool(query and query.strip())
-    image_query_present = query_image_pil is not None
-    text_emb_normalized_float32 = None
-    image_emb_normalized_float32 = None
-    gallery_images = []
-
-    if not current_chroma_client or not current_model or not current_db_path:
-        gr.Warning("Model or Database not loaded. Please select a model.")
-        return []
-    if not text_query_present and not image_query_present:
-        gr.Info("Please provide a text query or an image to search.")
-        return []
-
-    try:
-        collection = current_chroma_client.get_collection("images")
-    except Exception as e:
-        print(f"Error getting collection: {e}")
-        gr.Info(
-            "Database collection 'images' not found or DB not initialized. "
-            "Ensure `build-db.py` has been run for the selected model and then click 'Update/Sync Active DB'."
-        )
-        return []
-
-    folder_filter = query_filter_for_folder(active_folder)
-
-    if text_query_present:
-        print(f"Processing text query: '{query}'")
-        with torch.no_grad():
-            text_features_from_model = text_features(
-                query, current_model, current_processor, device
-            )
-            text_emb_normalized_float32 = F.normalize(
-                text_features_from_model.to(torch.float32), p=2, dim=-1
-            )
-
-    if image_query_present:
-        print("Processing image query...")
-        with torch.no_grad():
-            inputs = preprocess_images_cpu([query_image_pil], current_processor).to(
-                device
-            )
-            query_image_features = image_features(current_model, inputs)
-            image_emb_normalized_float32 = F.normalize(
-                query_image_features.to(torch.float32), p=2, dim=-1
-            )
-
-    if text_query_present and not image_query_present:
-        print("Search Mode: TEXT")
-        try:
-            query_kwargs = {
-                "query_embeddings": text_emb_normalized_float32.cpu()
-                .squeeze(0)
-                .numpy(),
-                "include": [
-                    "documents",
-                    "embeddings",
-                    "distances",
-                    "metadatas",
-                ],
-            }
-            query_kwargs.update(folder_filter)
-
-            query_results = query_files(
-                collection, int(initial_n_results_ui), **query_kwargs
-            )
-        except Exception as e:
-            print(f"ChromaDB query error (Text): {e}")
-            gr.Warning(f"Error searching images: {e}")
-            return []
-
-        if (
-            query_results["documents"]
-            and query_results["embeddings"]
-            and query_results["documents"][0]
-        ):
-            candidates_count = len(query_results["documents"][0])
-            print(f"Processing {candidates_count} candidates from DB (Text)")
-
-            img_embeddings_list = query_results["embeddings"][0]
-            all_img_embeddings_tensor = torch.tensor(
-                np.asarray(img_embeddings_list), dtype=torch.float32
-            ).to(device)
-
-            batch_cos_sim = F.cosine_similarity(
-                text_emb_normalized_float32.squeeze(0),
-                all_img_embeddings_tensor,
-                dim=-1,
-            )
-
-            has_logits = (
-                current_logit_scale_exp_val is not None
-                and current_logit_bias_val is not None
-            )
-            # Models without a logit scale/bias (EmbeddingGemma) threshold on cosine.
-            batch_logit_val_for_print = (
-                batch_cos_sim * current_logit_scale_exp_val + current_logit_bias_val
-                if has_logits
-                else batch_cos_sim
-            )
-            passes_threshold_mask = batch_logit_val_for_print > logit_thresh_ui
-
-            doc_paths_all = query_results["documents"][0]
-            metadatas_all = (query_results.get("metadatas") or [[]])[0] or []
-            passing_indices = torch.where(passes_threshold_mask)[0]
-
-            for idx_tensor in passing_indices:
-                idx = idx_tensor.item()
-                metadata = metadatas_all[idx] if idx < len(metadatas_all) else None
-                doc_path, caption = path_and_caption_from_result(
-                    doc_paths_all[idx], metadata
-                )
-                if os.path.exists(doc_path):
-                    score = batch_logit_val_for_print[idx].item()
-                    gallery_images.append(
-                        (doc_path, caption_with_score(caption, score, show_scores))
-                    )
-                else:
-                    print(f"Missing: {doc_path}")
-
-            if verbose_ui:
-                for i in range(candidates_count):
-                    metadata = metadatas_all[i] if i < len(metadatas_all) else None
-                    doc_path, _ = path_and_caption_from_result(
-                        doc_paths_all[i], metadata
-                    )
-                    cos_sim_val = batch_cos_sim[i].item()
-                    logit_val = batch_logit_val_for_print[i].item()
-                    status_char = "✓" if passes_threshold_mask[i].item() else "✗"
-                    log_details = f"(cos: {cos_sim_val:.4f})"
-                    if has_logits:
-                        sigmoid_val = torch.sigmoid(torch.tensor(logit_val)).item()
-                        log_details = f"(cos: {cos_sim_val:.4f}, logit: {logit_val:.4f}, sigmoid: {sigmoid_val:.4f})"
-                    print(f"{status_char} {doc_path} {log_details}")
-
-    elif image_query_present and not text_query_present:
-        print("Search Mode: IMAGE")
-        try:
-            query_kwargs = {
-                "query_embeddings": image_emb_normalized_float32.cpu()
-                .squeeze(0)
-                .numpy(),
-                "include": ["documents", "embeddings", "metadatas"],
-            }
-            query_kwargs.update(folder_filter)
-
-            query_results = query_files(
-                collection, int(initial_n_results_ui), **query_kwargs
-            )
-        except Exception as e:
-            print(f"ChromaDB query error (Image): {e}")
-            gr.Warning(f"Error searching images: {e}")
-            return []
-
-        if (
-            query_results["documents"]
-            and query_results["embeddings"]
-            and query_results["documents"][0]
-        ):
-            doc_paths_all = query_results["documents"][0]
-            metadatas_all = (query_results.get("metadatas") or [[]])[0] or []
-            db_img_embeddings_list = query_results["embeddings"][0]
-            all_db_img_embeddings_tensor = torch.tensor(
-                np.asarray(db_img_embeddings_list), dtype=torch.float32
-            ).to(device)
-            candidates_count = len(doc_paths_all)
-            print(f"Processing {candidates_count} candidates from DB (Image)")
-
-            batch_cos_sim_to_query_image = F.cosine_similarity(
-                image_emb_normalized_float32.squeeze(0),
-                all_db_img_embeddings_tensor,
-                dim=-1,
-            )
-            passes_threshold_mask = (
-                batch_cos_sim_to_query_image >= image_only_cosine_thresh_ui
-            )
-
-            passing_indices = torch.where(passes_threshold_mask)[0]
-            temp_results = []
-            for idx_tensor in passing_indices:
-                idx = idx_tensor.item()
-                metadata = metadatas_all[idx] if idx < len(metadatas_all) else None
-                doc_path, caption = path_and_caption_from_result(
-                    doc_paths_all[idx], metadata
-                )
-                temp_results.append(
-                    (doc_path, caption, batch_cos_sim_to_query_image[idx].item())
-                )
-
-            temp_results.sort(key=lambda x: x[2], reverse=True)
-
-            for doc_path, caption, cos_sim_val in temp_results:
-                if os.path.exists(doc_path):
-                    gallery_images.append(
-                        (
-                            doc_path,
-                            caption_with_score(caption, cos_sim_val, show_scores),
-                        )
-                    )
-                    if verbose_ui:
-                        print(f"✓ {doc_path} (img_cos_sim: {cos_sim_val:.4f})")
-                else:
-                    print(f"Missing: {doc_path}")
-
-            if verbose_ui and not gallery_images and doc_paths_all:
-                print("No images passed the image cosine similarity threshold.")
-                for i in range(len(doc_paths_all)):
-                    print(
-                        f"✗ {doc_paths_all[i]} (img_cos_sim: {batch_cos_sim_to_query_image[i].item():.4f})"
-                    )
-
-    elif text_query_present and image_query_present:
-        print("Search Mode: COMBINED")
-
-        try:
-            text_query_kwargs = {
-                "query_embeddings": text_emb_normalized_float32.cpu()
-                .squeeze(0)
-                .numpy(),
-                "include": ["documents", "embeddings", "metadatas"],
-            }
-            text_query_kwargs.update(folder_filter)
-
-            text_query_results = query_files(
-                collection, int(initial_n_results_ui), **text_query_kwargs
-            )
-        except Exception as e:
-            print(f"ChromaDB query error (Combined - Text Leg): {e}")
-            gr.Warning(f"Error in combined search (text leg): {e}")
-            return []
-
-        try:
-            image_query_kwargs = {
-                "query_embeddings": image_emb_normalized_float32.cpu()
-                .squeeze(0)
-                .numpy(),
-                "include": ["documents", "embeddings", "metadatas"],
-            }
-            image_query_kwargs.update(folder_filter)
-
-            image_query_results = query_files(
-                collection, int(initial_n_results_ui), **image_query_kwargs
-            )
-        except Exception as e:
-            print(f"ChromaDB query error (Combined - Image Leg): {e}")
-            gr.Warning(f"Error in combined search (image leg): {e}")
-            return []
-
-        candidate_data = {}
-        if text_query_results["documents"] and text_query_results["documents"][0]:
-            text_metadatas = (text_query_results.get("metadatas") or [[]])[0] or []
-            text_ids = text_query_results["ids"][0]
-            for i, doc_path in enumerate(text_query_results["documents"][0]):
-                metadata = text_metadatas[i] if i < len(text_metadatas) else None
-                result_path, caption = path_and_caption_from_result(doc_path, metadata)
-                # Keyed per Chroma record so every frame of a video gets scored.
-                record_id = text_ids[i]
-                if record_id not in candidate_data:
-                    candidate_data[record_id] = {
-                        "path": result_path,
-                        "caption": caption,
-                        "db_embedding": torch.tensor(
-                            text_query_results["embeddings"][0][i], dtype=torch.float32
-                        ).to(device),
-                    }
-
-        if image_query_results["documents"] and image_query_results["documents"][0]:
-            image_metadatas = (image_query_results.get("metadatas") or [[]])[0] or []
-            image_ids = image_query_results["ids"][0]
-            for i, doc_path in enumerate(image_query_results["documents"][0]):
-                metadata = image_metadatas[i] if i < len(image_metadatas) else None
-                result_path, caption = path_and_caption_from_result(doc_path, metadata)
-                record_id = image_ids[i]
-                if record_id not in candidate_data:
-                    candidate_data[record_id] = {
-                        "path": result_path,
-                        "caption": caption,
-                        "db_embedding": torch.tensor(
-                            image_query_results["embeddings"][0][i], dtype=torch.float32
-                        ).to(device),
-                    }
-
-        print(
-            f"Processing {len(candidate_data)} unique candidates from combined search."
-        )
-        final_combined_results_data = []  # List of (doc_path, combined_score, text_sim, image_sim)
-
-        candidate_ids = list(candidate_data.keys())
-        if candidate_ids:
-            all_db_embeddings_tensor = torch.stack(
-                [candidate_data[p]["db_embedding"] for p in candidate_ids]
-            )
-
-            text_sims_batch = F.cosine_similarity(
-                text_emb_normalized_float32, all_db_embeddings_tensor
-            )
-            image_sims_batch = F.cosine_similarity(
-                image_emb_normalized_float32, all_db_embeddings_tensor
-            )
-
-            combined_scores_batch = (text_sims_batch + image_sims_batch) / 2.0
-            passing_mask = combined_scores_batch >= combined_cosine_thresh_ui
-            passing_indices = torch.where(passing_mask)[0]
-
-            for idx in passing_indices:
-                candidate_id = candidate_ids[idx]
-                data = candidate_data[candidate_id]
-                doc_path = data["path"]
-                caption = data["caption"]
-                score = combined_scores_batch[idx].item()
-                ts = text_sims_batch[idx].item()
-                Is = image_sims_batch[idx].item()
-                final_combined_results_data.append((doc_path, caption, score, ts, Is))
-
-        final_combined_results_data.sort(key=lambda x: x[2], reverse=True)
-
-        for doc_path, caption, score, ts, Is in unique_by_path(
-            final_combined_results_data
-        )[: int(initial_n_results_ui)]:
-            if os.path.exists(doc_path):
-                gallery_images.append(
-                    (doc_path, caption_with_score(caption, score, show_scores))
-                )
-                if verbose_ui:
-                    print(
-                        f"✓ {doc_path} (comb_score: {score:.4f}, txt_sim: {ts:.4f}, img_sim: {Is:.4f})"
-                    )
-            else:
-                print(f"Missing: {doc_path}")
-
-        if verbose_ui and not gallery_images and candidate_data:
-            print("No candidates passed the combined similarity threshold.")
-            for data_dict in candidate_data.values():
-                doc_path = data_dict["path"]
-                db_img_embedding_tensor = data_dict["db_embedding"]
-                text_sim = F.cosine_similarity(
-                    text_emb_normalized_float32.squeeze(0),
-                    db_img_embedding_tensor.unsqueeze(0),
-                ).item()
-                image_sim = F.cosine_similarity(
-                    image_emb_normalized_float32.squeeze(0),
-                    db_img_embedding_tensor.unsqueeze(0),
-                ).item()
-                combined_score = (text_sim + image_sim) / 2.0
-                print(
-                    f"✗ {doc_path} (comb: {combined_score:.4f}, txt: {text_sim:.4f}, img: {image_sim:.4f})"
-                )
-
-    gallery_images = filter_gallery_by_active_folder(
-        unique_by_path(gallery_images), active_folder
-    )
-
-    result_count = len(gallery_images)
-    if result_count == 0:
-        print("No images found matching the criteria.")
-    else:
-        print(f"Returning {result_count} images.")
-
-    end_time = time.time()
-    print(f"Search completed in {(end_time - start_time):.2f}s")
-    return gallery_images
-
-
-def random_search(
-    initial_n_results_ui: int,
-    current_chroma_client,
-    current_db_path: str,
-    active_folder: str = "All",
-):
-    """Returns a random selection of images from ChromaDB."""
-    start_time = time.time()
-    gallery_images = []
-
-    if not current_chroma_client or not current_db_path:
-        gr.Warning("Database not loaded. Please select a model.")
-        return []
-
-    try:
-        current_chroma_client.get_collection("images")
-    except Exception as e:
-        print(f"Error getting collection: {e}")
-        gr.Info(
-            "Database collection 'images' not found or DB not initialized. "
-            "Ensure `build-db.py` has been run for the selected model and then click 'Update/Sync Active DB'."
-        )
-        return []
-
-    try:
-        records = IndexStore(current_db_path).sample_media(
-            int(initial_n_results_ui), active_folder
-        )
-        if not records:
-            gr.Info("No images found in the database.")
-            return []
-
-        print(f"Random search: Sampling {len(records)} images from the index.")
-
-        for record in records:
-            doc_path = record.path
-            if os.path.exists(doc_path):
-                gallery_images.append((doc_path, record.relative_path))
-            else:
-                print(f"Missing: {doc_path}")
-
-        gallery_images = filter_gallery_by_active_folder(gallery_images, active_folder)
-
-        result_count = len(gallery_images)
-        if result_count == 0:
-            print("No valid images found after random sampling.")
-        else:
-            print(f"Returning {result_count} random images.")
-
-        end_time = time.time()
-        print(f"Random search completed in {(end_time - start_time):.2f}s")
-        return gallery_images
-
-    except Exception as e:
-        print(f"Error in random search: {e}")
-        gr.Warning(f"Failed to retrieve random images: {e}", title="Error")
-        return []
+def search_status_update(status: str):
+    return gr.Markdown(value=status, visible=bool(status))
 
 
 def clear_search_and_gallery():
@@ -1613,8 +760,11 @@ def clear_search_and_gallery():
         None,
         [],
         [],
+        search_status_update(""),
+        [],
+        [],
         gr.Tabs(selected="tab_search", elem_classes=["hide-tabs-nav"]),
-        *render_duplicate_pair_view([], 0, ""),
+        *render_duplicate_pair_view([], 0, []),
     )
 
 
@@ -1630,25 +780,12 @@ def get_allowed_gallery_paths() -> list[str]:
     return paths
 
 
-def with_duplicate_gallery(fn):
-    """Also returns fn's gallery output (its first) for duplicate_gallery_state.
-
-    Trashing can't take the Gallery itself as an input: Gradio rejects gallery
-    inputs that reference files no longer on disk, which "Remove Record" is for.
-    """
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        result = fn(*args, **kwargs)
-        return (*result, result[0])
-
-    return wrapper
-
-
 def handle_gallery_select(evt: gr.SelectData):
-    """Remembers the selected result's path for the Show in Folder button."""
-    path = (evt.value.get("image") or evt.value["video"])["path"]
-    return path, gr.Button(visible=bool(path))
+    """Remembers the selected result's path for the gallery action buttons."""
+    value = evt.value if isinstance(evt.value, dict) else {}
+    media = value.get("image") or value.get("video") or {}
+    path = media.get("path") if isinstance(media, dict) else None
+    return path, gr.Row(visible=bool(path))
 
 
 def handle_reveal(path: str | None):
@@ -1660,6 +797,71 @@ def handle_reveal_duplicate(side: int, current_idx: int, pairs: list):
     """Reveals image A (side 1) or B (side 2) of the current duplicate pair."""
     if pairs and 0 <= current_idx < len(pairs):
         handle_reveal(pairs[current_idx][side])
+
+
+def load_similar_query_image(path: str | None):
+    """Decodes the selected image (or first frame of a video) as an image search query."""
+    if not path or not os.path.exists(path):
+        gr.Warning("Selected file is no longer available on disk.")
+        return None, None
+    try:
+        frames = decode_frames(path)
+        if not frames:
+            gr.Warning("Could not decode the selected file.")
+            return None, None
+        return "", frames[0]
+    except Exception as e:
+        print(f"Error loading query image '{path}': {e}")
+        gr.Warning(f"Could not load selected file for similarity search: {e}")
+        return None, None
+
+
+def handle_trash_search_result(
+    selected_path: str | None,
+    gallery_images: list,
+    current_db_path: str,
+    chroma_client,
+):
+    """Moves the selected search result to the Recycle Bin and removes it from the gallery."""
+    if not selected_path:
+        gr.Warning("No result selected.")
+        return (
+            gallery_images,
+            gallery_images,
+            gr.skip(),
+            None,
+            gr.Row(visible=False),
+        )
+
+    collection = None
+    if chroma_client:
+        try:
+            collection = chroma_client.get_collection("images")
+        except Exception as e:
+            print(f"Error accessing collection: {e}")
+
+    if not trash_and_delete_indexed_media(selected_path, current_db_path, collection):
+        gr.Warning(
+            f"Could not trash '{selected_path}'. File may be locked or permission denied."
+        )
+        return (
+            gallery_images,
+            gallery_images,
+            gr.skip(),
+            selected_path,
+            gr.Row(visible=True),
+        )
+
+    updated = filter_gallery_items(gallery_images, selected_path)
+    noun = "result" if len(updated) == 1 else "results"
+    status_text = f"{len(updated):,} {noun} remaining" if updated else ""
+    return (
+        updated,
+        updated,
+        search_status_update(status_text),
+        None,
+        gr.Row(visible=False),
+    )
 
 
 CSS_PATH = Path(__file__).with_name("style.css")
@@ -1726,6 +928,7 @@ if __name__ == "__main__":
 
         duplicate_pairs_state = gr.State([])
         selected_result_path_state = gr.State(None)
+        search_gallery_state = gr.State([])
         duplicate_gallery_state = gr.State([])
         duplicate_pair_idx_state = gr.State(0)
 
@@ -1772,18 +975,22 @@ if __name__ == "__main__":
                         value="All",
                         info="Search one indexed folder, or all of them.",
                     )
-                    # Newline-separated folder paths; parsed by handlers as the folder list.
-                    indexed_folders_state = gr.State("")
+                    indexed_folders_state = gr.State([])
                     index_summary = gr.HTML(container=True)
                     update_db_button = gr.Button(
                         "Update/Sync Full DB", variant="primary"
+                    )
+                    cancel_indexing_btn = gr.Button(
+                        "Cancel Indexing", variant="stop", visible=False, min_width=50
                     )
 
                     new_folder_textbox = gr.Textbox(
                         label="Add Folder",
                         placeholder="/path/to/your/images",
                     )
-                    add_folder_button = gr.Button("Add Folder", min_width=50)
+                    with gr.Row():
+                        add_folder_button = gr.Button("Add Folder", min_width=50)
+                        browse_folder_button = gr.Button("Browse", min_width=50)
 
                     delete_folder_dropdown = gr.Dropdown(
                         label="Remove Folder",
@@ -1847,7 +1054,15 @@ if __name__ == "__main__":
                         step=0.01,
                         value=FALLBACK_COMBINED_THRESHOLD,
                         label="Combined Search Threshold",
-                        info="Minimum average of text and image similarity. Higher = fewer, closer matches.",
+                        info="Minimum weighted average of image and text similarity. Higher = fewer, closer matches.",
+                    )
+                    combined_image_weight_slider = gr.Slider(
+                        minimum=0.0,
+                        maximum=1.0,
+                        step=0.05,
+                        value=DEFAULT_COMBINED_IMAGE_WEIGHT,
+                        label="Combined Image Weight",
+                        info="Balance between image (1.0) and text (0.0) in combined search. Default 0.65 favors the image.",
                     )
                     batch_size_slider = gr.Slider(
                         minimum=4,
@@ -1882,6 +1097,9 @@ if __name__ == "__main__":
                 ) as main_tabs,
             ):
                 with gr.Tab("Search Results", id="tab_search"):
+                    search_status_md = gr.Markdown(
+                        "", elem_id="search_status", visible=False
+                    )
                     results_gallery = gr.Gallery(
                         label="Search Results",
                         columns=3,
@@ -1890,9 +1108,14 @@ if __name__ == "__main__":
                         elem_id="gallery",
                         interactive=False,
                     )
-                    reveal_result_btn = gr.Button(
-                        "Show in Folder", visible=False, min_width=50
-                    )
+                    with gr.Row(
+                        visible=False, elem_classes=["gallery-actions-row"]
+                    ) as gallery_actions_row:
+                        reveal_result_btn = gr.Button("Show in Folder", min_width=50)
+                        find_similar_btn = gr.Button("Find Similar", min_width=50)
+                        trash_result_btn = gr.Button(
+                            "Move to Recycle Bin", variant="stop", min_width=50
+                        )
 
                 with (
                     gr.Tab(
@@ -1998,7 +1221,15 @@ if __name__ == "__main__":
             return (
                 [],
                 gr.Tabs(selected="tab_search", elem_classes=["hide-tabs-nav"]),
-                *render_duplicate_pair_view([], 0, ""),
+                *render_duplicate_pair_view([], 0, []),
+            )
+
+        def reset_results_and_duplicates():
+            return (
+                *empty_duplicate_results(),
+                [],
+                search_status_update(""),
+                [],
             )
 
         load_outputs = [
@@ -2019,14 +1250,12 @@ if __name__ == "__main__":
             soft_tokens_dropdown,
         ]
 
-        def update_all_folder_dropdowns(indexed_folders_text: str):
-            active_update = folder_dropdown_with_all(indexed_folders_text)
-            dup_update = folder_dropdown_with_all(indexed_folders_text)
+        def update_all_folder_dropdowns(indexed_folders: list[str]):
+            folders = list(indexed_folders or [])
+            active_update = folder_dropdown_with_all(folders)
+            dup_update = folder_dropdown_with_all(folders)
             delete_update = gr.Dropdown(
-                choices=[
-                    NO_FOLDER_CHOICE,
-                    *parse_indexed_folders_text(indexed_folders_text),
-                ],
+                choices=[NO_FOLDER_CHOICE, *folders],
                 value="",
             )
             return active_update, dup_update, delete_update
@@ -2043,6 +1272,13 @@ if __name__ == "__main__":
             "outputs": [index_summary],
         }
 
+        reset_after_switch_outputs = [
+            *inspector_and_gallery_outputs,
+            search_gallery_state,
+            search_status_md,
+            duplicate_gallery_state,
+        ]
+
         app.load(
             fn=load_and_switch_model_db,
             inputs=[active_model_path_state, soft_tokens_dropdown],
@@ -2053,9 +1289,9 @@ if __name__ == "__main__":
             inputs=[indexed_folders_state],
             outputs=folder_dropdowns,
         ).then(
-            fn=empty_duplicate_results,
+            fn=reset_results_and_duplicates,
             inputs=[],
-            outputs=inspector_and_gallery_outputs,
+            outputs=reset_after_switch_outputs,
         ).then(**refresh_index_summary)
 
         # .change, not .input: Gradio fires .input on every dropdown blur, changed or not.
@@ -2070,13 +1306,36 @@ if __name__ == "__main__":
                 inputs=[indexed_folders_state],
                 outputs=folder_dropdowns,
             ).then(
-                fn=empty_duplicate_results,
+                fn=reset_results_and_duplicates,
                 inputs=[],
-                outputs=inspector_and_gallery_outputs,
+                outputs=reset_after_switch_outputs,
             ).then(**refresh_index_summary)
 
+        def run_update_sync_ui(
+            current_model_path,
+            current_db_path,
+            active_model,
+            active_processor,
+            active_chroma_client,
+            batch_size_ui,
+            progress=gr.Progress(track_tqdm=True),
+        ):
+            _cancel_indexing_event.clear()
+            yield gr.Button(value="Cancel Indexing", visible=True, interactive=True)
+            handle_update_sync_button_click(
+                current_model_path,
+                current_db_path,
+                active_model,
+                active_processor,
+                active_chroma_client,
+                batch_size_ui,
+                progress=progress,
+                cancel_event=_cancel_indexing_event,
+            )
+            yield gr.Button(value="Cancel Indexing", visible=False, interactive=True)
+
         update_db_button.click(
-            fn=handle_update_sync_button_click,
+            fn=run_update_sync_ui,
             inputs=[
                 active_model_path_state,
                 active_db_path_state,
@@ -2085,16 +1344,53 @@ if __name__ == "__main__":
                 chroma_client_state,
                 batch_size_slider,
             ],
-            outputs=[],
+            outputs=[cancel_indexing_btn],
             show_progress="full",
-            # Progress needs a component to draw on and this event has no outputs.
             show_progress_on=[index_summary],
         ).then(**refresh_index_summary)
 
-        def handle_add_folder_with_dropdown_update(*args):
-            indexed_folders_result = handle_add_folder_button_click(*args)
-            return indexed_folders_result, *update_all_folder_dropdowns(
-                indexed_folders_result
+        cancel_indexing_btn.click(
+            fn=handle_cancel_indexing,
+            inputs=[],
+            outputs=[cancel_indexing_btn],
+            concurrency_limit=None,
+        )
+
+        def run_add_folder_ui(
+            new_folder_to_add,
+            current_model_path,
+            current_db_path,
+            active_model,
+            active_processor,
+            active_chroma_client,
+            batch_size_ui,
+            progress=gr.Progress(),
+        ):
+            _cancel_indexing_event.clear()
+            yield (
+                gr.skip(),
+                gr.skip(),
+                gr.skip(),
+                gr.skip(),
+                gr.skip(),
+                gr.Button(value="Cancel Indexing", visible=True, interactive=True),
+            )
+            indexed_folders_result, textbox_value = handle_add_folder_button_click(
+                new_folder_to_add,
+                current_model_path,
+                current_db_path,
+                active_model,
+                active_processor,
+                active_chroma_client,
+                batch_size_ui,
+                progress=progress,
+                cancel_event=_cancel_indexing_event,
+            )
+            yield (
+                indexed_folders_result,
+                *update_all_folder_dropdowns(indexed_folders_result),
+                textbox_value,
+                gr.Button(value="Cancel Indexing", visible=False, interactive=True),
             )
 
         def handle_delete_folder_with_dropdown_update(*args):
@@ -2103,9 +1399,15 @@ if __name__ == "__main__":
                 indexed_folders_result
             )
 
+        browse_folder_button.click(
+            fn=browse_for_folder,
+            inputs=[],
+            outputs=[new_folder_textbox],
+        )
+
         gr.on(
             [add_folder_button.click, new_folder_textbox.submit],
-            fn=handle_add_folder_with_dropdown_update,
+            fn=run_add_folder_ui,
             inputs=[
                 new_folder_textbox,
                 active_model_path_state,
@@ -2115,7 +1417,12 @@ if __name__ == "__main__":
                 chroma_client_state,
                 batch_size_slider,
             ],
-            outputs=[indexed_folders_state, *folder_dropdowns],
+            outputs=[
+                indexed_folders_state,
+                *folder_dropdowns,
+                new_folder_textbox,
+                cancel_indexing_btn,
+            ],
             show_progress="full",
         ).then(**refresh_index_summary)
 
@@ -2126,8 +1433,21 @@ if __name__ == "__main__":
             show_progress="full",
         ).then(**refresh_index_summary)
 
+        def run_find_duplicates_ui(*args, progress=gr.Progress(track_tqdm=True)):
+            result = with_duplicate_gallery(handle_find_duplicates)(
+                *args, progress=progress
+            )
+            gallery = result[0]
+            pairs = result[1]
+            status = (
+                f"{len(pairs):,} duplicate {'pair' if len(pairs) == 1 else 'pairs'} found"
+                if pairs
+                else "No duplicate pairs found."
+            )
+            return (*result, gallery, search_status_update(status))
+
         find_duplicates_button.click(
-            fn=with_duplicate_gallery(handle_find_duplicates),
+            fn=run_find_duplicates_ui,
             inputs=[
                 duplicate_folder_dropdown,
                 duplicate_threshold_slider,
@@ -2142,7 +1462,12 @@ if __name__ == "__main__":
                 indexed_folders_state,
                 show_dismissed_checkbox,
             ],
-            outputs=[*inspector_and_gallery_outputs, duplicate_gallery_state],
+            outputs=[
+                *inspector_and_gallery_outputs,
+                duplicate_gallery_state,
+                search_gallery_state,
+                search_status_md,
+            ],
             show_progress="full",
         ).then(**refresh_index_summary)
 
@@ -2157,8 +1482,8 @@ if __name__ == "__main__":
 
         trash_a_btn.click(
             fn=with_duplicate_gallery(
-                lambda idx, pairs, gal, db, client, text: handle_trash_duplicate(
-                    "left", idx, pairs, gal, db, client, text
+                lambda idx, pairs, gal, db, client, folders: handle_trash_duplicate(
+                    "left", idx, pairs, gal, db, client, folders
                 )
             ),
             inputs=trash_inputs,
@@ -2167,8 +1492,8 @@ if __name__ == "__main__":
 
         trash_b_btn.click(
             fn=with_duplicate_gallery(
-                lambda idx, pairs, gal, db, client, text: handle_trash_duplicate(
-                    "right", idx, pairs, gal, db, client, text
+                lambda idx, pairs, gal, db, client, folders: handle_trash_duplicate(
+                    "right", idx, pairs, gal, db, client, folders
                 )
             ),
             inputs=trash_inputs,
@@ -2191,18 +1516,35 @@ if __name__ == "__main__":
         results_gallery.select(
             fn=handle_gallery_select,
             inputs=None,
-            outputs=[selected_result_path_state, reveal_result_btn],
+            outputs=[selected_result_path_state, gallery_actions_row],
         )
-        # Forget the selection once its preview is gone, so the button can't reveal a stale file.
+        # Forget the selection once its preview is gone, so actions can't target a stale file.
         gr.on(
             [results_gallery.change, results_gallery.preview_close],
-            fn=lambda: (None, gr.Button(visible=False)),
+            fn=lambda: (None, gr.Row(visible=False)),
             inputs=None,
-            outputs=[selected_result_path_state, reveal_result_btn],
+            outputs=[selected_result_path_state, gallery_actions_row],
         )
         reveal_result_btn.click(
             fn=handle_reveal, inputs=[selected_result_path_state], outputs=None
         )
+        trash_result_btn.click(
+            fn=handle_trash_search_result,
+            inputs=[
+                selected_result_path_state,
+                search_gallery_state,
+                active_db_path_state,
+                chroma_client_state,
+            ],
+            outputs=[
+                results_gallery,
+                search_gallery_state,
+                search_status_md,
+                selected_result_path_state,
+                gallery_actions_row,
+            ],
+        ).then(**refresh_index_summary)
+
         reveal_a_btn.click(
             fn=lambda idx, pairs: handle_reveal_duplicate(1, idx, pairs),
             inputs=[duplicate_pair_idx_state, duplicate_pairs_state],
@@ -2223,19 +1565,21 @@ if __name__ == "__main__":
         # Gradio drops visibility updates sent while this tab is unmounted (results
         # arrive with the Search tab selected), so re-render the pair on open.
         duplicates_tab.select(
-            fn=lambda idx, pairs, text: handle_duplicate_nav(0, idx, pairs, text),
+            fn=lambda idx, pairs, folders: handle_duplicate_nav(0, idx, pairs, folders),
             inputs=nav_inputs,
             outputs=inspector_outputs,
         )
 
         prev_pair_btn.click(
-            fn=lambda idx, pairs, text: handle_duplicate_nav(-1, idx, pairs, text),
+            fn=lambda idx, pairs, folders: handle_duplicate_nav(
+                -1, idx, pairs, folders
+            ),
             inputs=nav_inputs,
             outputs=inspector_outputs,
         )
 
         next_pair_btn.click(
-            fn=lambda idx, pairs, text: handle_duplicate_nav(1, idx, pairs, text),
+            fn=lambda idx, pairs, folders: handle_duplicate_nav(1, idx, pairs, folders),
             inputs=nav_inputs,
             outputs=inspector_outputs,
         )
@@ -2256,16 +1600,51 @@ if __name__ == "__main__":
             verbose_checkbox,
             active_folder_dropdown,
             show_scores_checkbox,
+            combined_image_weight_slider,
         ]
+        search_outputs = [results_gallery, search_gallery_state, search_status_md]
+
+        def run_search(*args):
+            gallery, status = search(*args)
+            return gallery, gallery, search_status_update(status)
+
+        def run_random_search(*args):
+            gallery, status = random_search(*args)
+            return gallery, gallery, search_status_update(status)
+
+        def handle_find_similar(selected_path, *rest_search_args):
+            query_text, pil_img = load_similar_query_image(selected_path)
+            if pil_img is None:
+                return gr.skip()
+            gallery, status = search(query_text, pil_img, *rest_search_args)
+            return (
+                query_text,
+                pil_img,
+                gallery,
+                gallery,
+                search_status_update(status),
+                *reset_duplicate_view(),
+            )
+
+        find_similar_btn.click(
+            fn=handle_find_similar,
+            inputs=[selected_result_path_state, *search_inputs[2:]],
+            outputs=[
+                query_textbox,
+                query_image_input,
+                *search_outputs,
+                *duplicate_view_reset_outputs,
+            ],
+        )
 
         query_textbox.submit(
             fn=reset_duplicate_view,
             inputs=[],
             outputs=duplicate_view_reset_outputs,
         ).then(
-            fn=search,
+            fn=run_search,
             inputs=search_inputs,
-            outputs=[results_gallery],
+            outputs=search_outputs,
         )
 
         search_button.click(
@@ -2273,9 +1652,9 @@ if __name__ == "__main__":
             inputs=[],
             outputs=duplicate_view_reset_outputs,
         ).then(
-            fn=search,
+            fn=run_search,
             inputs=search_inputs,
-            outputs=[results_gallery],
+            outputs=search_outputs,
         )
 
         def live_search(live: bool, model, query: str, query_image_pil, *search_args):
@@ -2283,14 +1662,22 @@ if __name__ == "__main__":
             # Without a model, stay quiet rather than warn per keystroke; Enter still warns.
             if not live or model is None or query_image_pil is not None:
                 return gr.skip()
-            results = search(query, None, *search_args) if query.strip() else []
-            return (results, *reset_duplicate_view())
+            if query.strip():
+                results, status = search(query, None, *search_args)
+            else:
+                results, status = [], ""
+            return (
+                results,
+                results,
+                search_status_update(status),
+                *reset_duplicate_view(),
+            )
 
         # .change, not .input: Gradio's .input doesn't fire when characters are deleted.
         query_textbox.change(
             fn=live_search,
             inputs=[live_search_checkbox, model_state, *search_inputs],
-            outputs=[results_gallery, *duplicate_view_reset_outputs],
+            outputs=[*search_outputs, *duplicate_view_reset_outputs],
             # Runs one search at a time and queues only the newest keystroke behind it.
             trigger_mode="always_last",
             show_progress="hidden",
@@ -2307,9 +1694,9 @@ if __name__ == "__main__":
             inputs=[],
             outputs=duplicate_view_reset_outputs,
         ).then(
-            fn=random_search,
+            fn=run_random_search,
             inputs=random_search_inputs,
-            outputs=[results_gallery],
+            outputs=search_outputs,
         )
 
         clear_button.click(
@@ -2319,7 +1706,10 @@ if __name__ == "__main__":
                 query_textbox,
                 query_image_input,
                 results_gallery,
+                search_gallery_state,
+                search_status_md,
                 duplicate_pairs_state,
+                duplicate_gallery_state,
                 main_tabs,
                 *inspector_outputs,
             ],

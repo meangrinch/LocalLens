@@ -23,12 +23,25 @@ DISMISSED_PAIRS_FILENAME = "dismissed_pairs.sqlite"
 FRAME_SAMPLING_KEY = "frame_sampling"
 STILL_DECODING_KEY = "still_decoding"
 
-IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"]
+IMAGE_EXTENSIONS = [
+    ".jpg",
+    ".jpeg",
+    ".jfif",
+    ".png",
+    ".gif",
+    ".bmp",
+    ".webp",
+    ".tif",
+    ".tiff",
+]
 VIDEO_EXTENSIONS = [".mp4", ".mov", ".avi", ".mkv", ".webm"]
 ALL_EXTENSIONS = IMAGE_EXTENSIONS + VIDEO_EXTENSIONS
 ORIENTATION_TAG = 0x0112
 # Sampled frames at least this similar to an already kept frame are not stored.
 FRAME_DISTINCT_THRESHOLD = 0.95
+
+_INITIALIZED_INDEX_DBS: set[str] = set()
+_INITIALIZED_DISMISSED_DBS: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -214,6 +227,32 @@ def delete_media_embeddings(collection, media_ids: list[str]) -> None:
         collection.delete(where={"media_id": {"$in": batch}})
 
 
+def update_media_folder_metadata(collection, records: list[MediaRecord]) -> None:
+    """Updates folder metadata on existing Chroma records (all frames) after reassignment."""
+    if not records:
+        return
+    records_by_id = {record.media_id: record for record in records}
+    for batch in batched(list(records_by_id.keys()), 500):
+        existing = collection.get(
+            where={"media_id": {"$in": batch}},
+            include=["metadatas"],
+        )
+        ids = existing.get("ids") or []
+        metadatas = existing.get("metadatas") or []
+        update_ids, update_metadatas = [], []
+        for chroma_id, meta in zip(ids, metadatas):
+            meta = meta or {}
+            record = records_by_id.get(meta.get("media_id"))
+            if record is None:
+                continue
+            update_ids.append(chroma_id)
+            update_metadatas.append(
+                {**record.to_metadata(), "frame": meta.get("frame", 0)}
+            )
+        if update_ids:
+            collection.update(ids=update_ids, metadatas=update_metadatas)
+
+
 def kept_frame_rows(
     records: list[MediaRecord],
     embeddings: np.ndarray,
@@ -245,6 +284,7 @@ def write_media_embeddings(
     embeddings: np.ndarray,
     frame_paths: list[str],
     frame_threshold: float = FRAME_DISTINCT_THRESHOLD,
+    kept_by_id: dict[str, list[int]] | None = None,
 ) -> list[MediaRecord]:
     """Replaces each media file's Chroma records with its distinct frames.
 
@@ -252,7 +292,8 @@ def write_media_embeddings(
     kept frame is stored under its media_id; several frames get `media_id:k`.
     Returns the records that had at least one embedding.
     """
-    kept_by_id = kept_frame_rows(records, embeddings, frame_paths, frame_threshold)
+    if kept_by_id is None:
+        kept_by_id = kept_frame_rows(records, embeddings, frame_paths, frame_threshold)
     written = [record for record in records if record.media_id in kept_by_id]
     if not written:
         return []
@@ -281,11 +322,16 @@ class IndexStore:
     def __init__(self, db_path: str):
         self.db_path = canonical_path(db_path)
         self.sqlite_path = os.path.join(self.db_path, INDEX_DB_FILENAME)
-        os.makedirs(self.db_path, exist_ok=True)
-        self.ensure_schema()
+        if self.sqlite_path not in _INITIALIZED_INDEX_DBS or not os.path.exists(
+            self.sqlite_path
+        ):
+            os.makedirs(self.db_path, exist_ok=True)
+            self.ensure_schema()
+            _INITIALIZED_INDEX_DBS.add(self.sqlite_path)
 
     def _open_connection(self):
-        conn = sqlite3.connect(self.sqlite_path)
+        conn = sqlite3.connect(self.sqlite_path, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -300,6 +346,7 @@ class IndexStore:
 
     def ensure_schema(self) -> None:
         with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     key TEXT PRIMARY KEY,
@@ -539,19 +586,83 @@ class IndexStore:
                     f"DELETE FROM media WHERE media_id IN ({placeholders})", batch
                 )
 
-    def delete_folder(self, folder_path: str) -> tuple[bool, list[str]]:
+    def delete_folder(
+        self, folder_path: str
+    ) -> tuple[bool, list[str], list[MediaRecord]]:
         folder_id = folder_id_for_path(folder_path)
+        now = time.time()
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT media_id FROM media WHERE folder_id = ?", (folder_id,)
+                "SELECT * FROM media WHERE folder_id = ?", (folder_id,)
             ).fetchall()
-            media_ids = [row["media_id"] for row in rows]
             folder_row = conn.execute(
                 "SELECT folder_id FROM folders WHERE folder_id = ?", (folder_id,)
             ).fetchone()
-            conn.execute("DELETE FROM media WHERE folder_id = ?", (folder_id,))
             conn.execute("DELETE FROM folders WHERE folder_id = ?", (folder_id,))
-        return bool(folder_row or media_ids), media_ids
+
+            remaining_folders = [
+                row["path"]
+                for row in conn.execute("SELECT path FROM folders").fetchall()
+            ]
+            remaining_folders.sort(key=lambda item: len(path_key(item)), reverse=True)
+
+            deleted_ids: list[str] = []
+            reassigned: list[MediaRecord] = []
+            for row in rows:
+                new_folder = next(
+                    (
+                        folder
+                        for folder in remaining_folders
+                        if is_path_under_folder(row["path"], folder)
+                    ),
+                    None,
+                )
+                if new_folder is not None:
+                    new_folder_abs = canonical_path(new_folder)
+                    new_folder_key = path_key(new_folder_abs)
+                    new_folder_id = stable_id(new_folder_key)
+                    updated = MediaRecord(
+                        media_id=row["media_id"],
+                        path=row["path"],
+                        path_key=row["path_key"],
+                        folder_id=new_folder_id,
+                        folder_path=new_folder_abs,
+                        folder_key=new_folder_key,
+                        relative_path=relative_caption(row["path"], new_folder_abs),
+                        media_type=row["media_type"],
+                        mtime=row["mtime"],
+                        size=row["size"],
+                    )
+                    reassigned.append(updated)
+                else:
+                    deleted_ids.append(row["media_id"])
+
+            if reassigned:
+                conn.executemany(
+                    """
+                    UPDATE media
+                    SET folder_id = ?, folder_path = ?, folder_key = ?,
+                        relative_path = ?, updated_at = ?
+                    WHERE media_id = ?
+                    """,
+                    [
+                        (
+                            rec.folder_id,
+                            rec.folder_path,
+                            rec.folder_key,
+                            rec.relative_path,
+                            now,
+                            rec.media_id,
+                        )
+                        for rec in reassigned
+                    ],
+                )
+            for batch in batched(deleted_ids, 500):
+                placeholders = ",".join("?" for _ in batch)
+                conn.execute(
+                    f"DELETE FROM media WHERE media_id IN ({placeholders})", batch
+                )
+        return bool(folder_row or rows), deleted_ids, reassigned
 
     def sample_media(
         self, limit: int, folder_path: str | None = None
@@ -586,23 +697,31 @@ class DismissedPairs:
     """Pairs marked as not duplicates, shared by the indexes of every model."""
 
     def __init__(self, db_root: str):
-        os.makedirs(db_root, exist_ok=True)
-        self.sqlite_path = os.path.join(db_root, DISMISSED_PAIRS_FILENAME)
-        with self.connect() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS dismissed_pairs (
-                    key_a TEXT NOT NULL,
-                    key_b TEXT NOT NULL,
-                    stamp_a TEXT NOT NULL,
-                    stamp_b TEXT NOT NULL,
-                    dismissed_at REAL NOT NULL,
-                    PRIMARY KEY (key_a, key_b)
-                )
-                """)
+        self.sqlite_path = os.path.join(
+            canonical_path(db_root), DISMISSED_PAIRS_FILENAME
+        )
+        if self.sqlite_path not in _INITIALIZED_DISMISSED_DBS or not os.path.exists(
+            self.sqlite_path
+        ):
+            os.makedirs(db_root, exist_ok=True)
+            with self.connect() as conn:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS dismissed_pairs (
+                        key_a TEXT NOT NULL,
+                        key_b TEXT NOT NULL,
+                        stamp_a TEXT NOT NULL,
+                        stamp_b TEXT NOT NULL,
+                        dismissed_at REAL NOT NULL,
+                        PRIMARY KEY (key_a, key_b)
+                    )
+                    """)
+            _INITIALIZED_DISMISSED_DBS.add(self.sqlite_path)
 
     @contextmanager
     def connect(self):
-        conn = sqlite3.connect(self.sqlite_path)
+        conn = sqlite3.connect(self.sqlite_path, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = 5000")
         try:
             yield conn
             conn.commit()
@@ -640,7 +759,15 @@ class DismissedPairs:
             )
 
     def is_dismissed(self, path_a: str, path_b: str) -> bool:
-        return not self.undismissed([(0.0, path_a, path_b)])
+        first, second = self._ordered(path_a, path_b)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT stamp_a, stamp_b FROM dismissed_pairs WHERE key_a = ? AND key_b = ?",
+                (path_key(first), path_key(second)),
+            ).fetchone()
+        if row is None:
+            return False
+        return (row[0], row[1]) == (_file_stamp(first), _file_stamp(second))
 
     def undismissed(self, pairs: list) -> list:
         """The (score, path_a, path_b) pairs that are not currently dismissed."""
@@ -877,6 +1004,16 @@ def get_media_file_info(
         else:
             with Image.open(canonical) as img:
                 w, h = img.size
+                if img.format == "TIFF":
+                    orientation = img.getexif().get(ORIENTATION_TAG, 1)
+                elif img.info.get("exif"):
+                    exif = Image.Exif()
+                    exif.load(img.info["exif"])
+                    orientation = exif.get(ORIENTATION_TAG, 1)
+                else:
+                    orientation = 1
+                if orientation in (5, 6, 7, 8):
+                    w, h = h, w
         if w and h:
             dimensions = (w, h)
             dim_str = f"{w} × {h}"

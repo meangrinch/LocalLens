@@ -38,6 +38,20 @@
     display: none !important;
 }
 
+#search_status {
+    margin-bottom: 6px;
+    color: var(--body-text-color-subdued);
+    font-size: 0.875rem;
+}
+
+#search_status p {
+    margin: 0;
+}
+
+.gallery-actions-row {
+    margin-top: 8px;
+}
+
 /* Hide tab navigation header when not in duplicate mode */
 .hide-tabs-nav > .tab-wrapper {
     display: none !important;

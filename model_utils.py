@@ -12,12 +12,11 @@ from huggingface_hub import constants as hf_constants
 from PIL import Image, ImageOps
 from transformers import AutoConfig, AutoModel, AutoProcessor
 
-from index_store import FRAME_DISTINCT_THRESHOLD
+from index_store import FRAME_DISTINCT_THRESHOLD, VIDEO_EXTENSIONS
 
 # Keep each model's weights in its own cache folder, so deleting that folder frees them.
 hf_constants.HF_HUB_DISABLE_SHARED_BLOBS = True
 
-VIDEO_EXTENSIONS_UTILS = [".mp4", ".mov", ".avi", ".mkv", ".webm"]
 TRUST_REMOTE_MODEL_CODE = True
 # Decode JPEGs to at least this multiple of the model input size. Measured drift vs a
 # full decode: worst-case cosine ~0.998, while 1x drifted to ~0.984 on SigLIP2 so400m.
@@ -147,36 +146,41 @@ def _sample_indices(frame_count: int) -> list[int]:
     return sorted({int(i) for i in np.linspace(0, frame_count - 1, N_FRAMES)})
 
 
-def _read_video_frames(path: str, indices: list[int] | None) -> list[np.ndarray]:
-    """Reads the given frame indices, or just the first frame when indices is None."""
+def _extract_video_frames(path: str) -> list[Image.Image]:
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
+        cap.release()
         raise OSError(f"Cannot open video: {path}")
+    frames = []
+    frame_count = 0
     try:
-        if indices is None:
-            ok, frame = cap.read()
-            return [frame] if ok and frame is not None else []
-        frames = []
-        for index in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if frame_count > 0:
+            for index in _sample_indices(frame_count):
+                if index > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    frames.append(frame)
+        else:
+            # Frame count unknown (common for WebM): read the first frame directly.
             ok, frame = cap.read()
             if ok and frame is not None:
                 frames.append(frame)
-        return frames
     finally:
         cap.release()
 
+    if not frames and frame_count > 0:
+        # Every seek failed; reopen and try reading the first frame sequentially.
+        cap = cv2.VideoCapture(path)
+        try:
+            if cap.isOpened():
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    frames.append(frame)
+        finally:
+            cap.release()
 
-def _extract_video_frames(path: str) -> list[Image.Image]:
-    cap = cv2.VideoCapture(path)
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
-    cap.release()
-    frames = []
-    if frame_count > 0:
-        frames = _read_video_frames(path, _sample_indices(frame_count))
-    if not frames:
-        # Frame count unknown (common for WebM) or every seek failed.
-        frames = _read_video_frames(path, None)
     if not frames:
         raise OSError(f"Could not read frame from video: {path}")
     return [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in frames]
@@ -233,7 +237,7 @@ def decode_frames(
     path: str, min_edge_for: MinEdgeFor | None = None
 ) -> list[Image.Image]:
     """RGB frames for a media file: one for still images, up to N_FRAMES otherwise."""
-    if os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS_UTILS:
+    if os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS:
         frames = _extract_video_frames(path)
     else:
         with Image.open(path) as src:
@@ -242,11 +246,11 @@ def decode_frames(
             if src.format in ANIMATED_FORMATS and getattr(src, "is_animated", False):
                 frames = _read_animation_frames(src)
             else:
-                if min_edge_for:
+                edge = min_edge_for(*src.size) if min_edge_for else None
+                if edge:
                     # libjpeg DCT scaling (JPEG only): skips most decode work on large photos.
-                    edge = min_edge_for(*src.size)
                     src.draft("RGB", (edge, edge))
-                return [ImageOps.exif_transpose(src).convert("RGB")]
+                return [_shrink(ImageOps.exif_transpose(src).convert("RGB"), edge)]
     return [
         _shrink(frame, min_edge_for(*frame.size) if min_edge_for else None)
         for frame in frames

@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-import app
-from app import render_duplicate_pair_view
+import duplicate_ui
+from duplicate_ui import render_duplicate_pair_view
 from index_store import get_media_file_info
 
 
@@ -32,11 +32,11 @@ def make_video(path):
 
 
 def test_render_duplicate_pair_view_uses_video_player_for_videos(tmp, monkeypatch):
-    monkeypatch.setattr(app, "DB_ROOT", os.path.join(tmp, "db"))
+    monkeypatch.setattr(duplicate_ui, "DB_ROOT", os.path.join(tmp, "db"))
     video = make_video(os.path.join(tmp, "clip.mp4"))
     image = make_image(os.path.join(tmp, "still.png"))
 
-    res = render_duplicate_pair_view([(0.99, video, image)], 0, tmp)
+    res = render_duplicate_pair_view([(0.99, video, image)], 0, [tmp])
     img_a, img_b, vid_a, vid_b = res[3], res[5], res[11], res[12]
     assert vid_a["visible"] and vid_a["value"] == video
     assert not img_a["visible"]
@@ -47,6 +47,16 @@ def test_render_duplicate_pair_view_uses_video_player_for_videos(tmp, monkeypatc
 def test_get_media_file_info_reads_video_resolution(tmp):
     video = make_video(os.path.join(tmp, "clip.mp4"))
     assert get_media_file_info(video)["dim_str"] == "32 × 32"
+
+
+def test_get_media_file_info_applies_exif_orientation(tmp):
+    path = os.path.join(tmp, "rotated.jpg")
+    exif = Image.Exif()
+    exif[0x0112] = 6  # 90° CW
+    Image.new("RGB", (200, 100), color="red").save(path, exif=exif)
+    info = get_media_file_info(path)
+    assert info["dimensions"] == (100, 200)
+    assert info["dim_str"] == "100 × 200"
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")

@@ -109,6 +109,34 @@ def test_failed_seeks_keep_frames_that_decoded(tmp_path, monkeypatch):
     assert len(decode_frames(path)) == 2
 
 
+def test_video_capture_opens_once_and_skips_seek_for_frame_zero(tmp_path, monkeypatch):
+    path = write_video(tmp_path / "v.mp4", [RED, GREEN, BLUE])
+    opens = 0
+    seek_targets = []
+
+    real_cls = cv2.VideoCapture
+
+    class TrackingCapture:
+        def __init__(self, target):
+            nonlocal opens
+            opens += 1
+            self.cap = real_cls(target)
+
+        def set(self, prop, value):
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                seek_targets.append(value)
+            return self.cap.set(prop, value)
+
+        def __getattr__(self, name):
+            return getattr(self.cap, name)
+
+    monkeypatch.setattr(model_utils.cv2, "VideoCapture", TrackingCapture)
+    frames = decode_frames(path)
+    assert len(frames) == N_FRAMES
+    assert opens == 1
+    assert 0 not in seek_targets
+
+
 def test_distinct_frame_indices_keeps_first_of_each_near_duplicate_run():
     a, b = np.array([1.0, 0.0]), np.array([0.0, 1.0])
     near_a = np.array([0.99, 0.141])

@@ -38,9 +38,11 @@ py-modules = [
     "app",
     "build_db",
     "device",
+    "duplicate_ui",
     "find_duplicates",
     "index_store",
     "model_utils",
+    "search",
 ]
 
 [tool.setuptools.dynamic]

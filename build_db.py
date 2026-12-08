@@ -1,5 +1,6 @@
 import argparse
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -15,6 +16,7 @@ from index_store import (
     delete_media_embeddings,
     migrate_legacy_db,
     open_images_collection,
+    update_media_folder_metadata,
     write_indexed_folders_mirror,
     write_media_embeddings,
 )
@@ -28,9 +30,6 @@ from model_utils import (
 
 torch.set_float32_matmul_precision("high")
 
-model = None
-processor = None
-client = None
 device = get_best_device()
 dtype = get_best_dtype(device)
 
@@ -60,12 +59,15 @@ def _upsert_records_with_store(
     device,
     batch_size_param: int,
     progress_callback=None,
-) -> int:
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, int, bool]:
     if not records:
-        return 0
+        return 0, 0, False
 
     store = IndexStore(db_path_str)
     processed_count = 0
+    skipped_count = 0
+    cancelled = False
     batch_groups = list(batched(records, batch_size_param))
     total_batches = len(batch_groups)
 
@@ -79,19 +81,31 @@ def _upsert_records_with_store(
 
     # Prefetch decode+CPU preprocess of the next batch while the GPU embeds.
     with ThreadPoolExecutor(max_workers=1) as prepare_executor:
-        prepare_future = prepare_executor.submit(_prepare, batch_groups[0])
+        prepare_future = None
+        if not (cancel_event is not None and cancel_event.is_set()):
+            prepare_future = prepare_executor.submit(_prepare, batch_groups[0])
 
         for batch_number, batch_records in enumerate(batch_groups, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                if prepare_future is not None:
+                    prepare_future.cancel()
+                break
+
             batch_start = time.perf_counter()
             prepared, prepare_error = prepare_future.result()
+            prepare_future = None
 
-            if batch_number < total_batches:
+            if batch_number < total_batches and not (
+                cancel_event is not None and cancel_event.is_set()
+            ):
                 prepare_future = prepare_executor.submit(
                     _prepare, batch_groups[batch_number]
                 )
 
             if prepare_error is not None:
                 print(f"Error processing batch: {prepare_error}")
+                skipped_count += len(batch_records)
                 continue
 
             inputs, processed_files = prepared
@@ -99,6 +113,7 @@ def _upsert_records_with_store(
                 print(
                     f"Batch failed: {len(batch_records)} files could not be processed"
                 )
+                skipped_count += len(batch_records)
                 continue
 
             try:
@@ -116,9 +131,11 @@ def _upsert_records_with_store(
                 _store_processed_records(store, batch_processed_records)
             except Exception as e:
                 print(f"Error processing batch: {e}")
+                skipped_count += len(batch_records)
                 continue
 
             processed_count += len(batch_processed_records)
+            skipped_count += len(batch_records) - len(batch_processed_records)
             batch_duration = time.perf_counter() - batch_start
             print(
                 f"Batch {batch_number}/{total_batches}: "
@@ -135,7 +152,7 @@ def _upsert_records_with_store(
                 batch_duration_seconds=batch_duration,
             )
 
-    return processed_count
+    return processed_count, skipped_count, cancelled
 
 
 def process_images(
@@ -148,6 +165,7 @@ def process_images(
     progress_callback=None,
     batch_size_param=128,
     db_path_str: str | None = None,
+    cancel_event: threading.Event | None = None,
 ):
     if not db_path_str:
         raise ValueError("db_path_str is required for indexed processing.")
@@ -165,7 +183,7 @@ def process_images(
 
     if mode == "add":
         print(f"Adding folders: {', '.join(folders)}")
-        records_to_embed = []
+        records_by_id = {}
         for folder_arg in folders:
             folder_path = canonical_path(folder_arg)
             if not os.path.isdir(folder_path):
@@ -173,8 +191,10 @@ def process_images(
                 continue
             store.upsert_folder(folder_path)
             folder_records = build_media_records(folder_path)
-            records_to_embed.extend(store.records_needing_embedding(folder_records))
+            for record in store.records_needing_embedding(folder_records):
+                records_by_id.setdefault(record.media_id, record)
 
+        records_to_embed = list(records_by_id.values())
         _emit_progress(
             progress_callback,
             "start_processing",
@@ -185,12 +205,16 @@ def process_images(
         if not records_to_embed:
             print("No new or changed media files found to add")
             _emit_progress(
-                progress_callback, "all_batches_done", total_successfully_added=0
+                progress_callback,
+                "all_batches_done",
+                total_successfully_added=0,
+                total_skipped=0,
+                cancelled=False,
             )
-            return
+            return 0, 0, False
 
         print(f"Processing {len(records_to_embed)} images...")
-        processed_count = _upsert_records_with_store(
+        processed_count, skipped_count, cancelled = _upsert_records_with_store(
             db_path_str,
             records_to_embed,
             collection,
@@ -199,13 +223,17 @@ def process_images(
             device,
             batch_size_param,
             progress_callback,
+            cancel_event=cancel_event,
         )
         print(f"Successfully added or updated {processed_count} images")
         _emit_progress(
             progress_callback,
             "all_batches_done",
             total_successfully_added=processed_count,
+            total_skipped=skipped_count,
+            cancelled=cancelled,
         )
+        return processed_count, skipped_count, cancelled
 
     elif mode == "update":
         print("Updating database...")
@@ -240,10 +268,10 @@ def process_images(
             folders_being_processed=folders,
             total_images_to_process=len(records_to_embed),
         )
-        total_added = 0
+        total_added, total_skipped, cancelled = 0, 0, False
         if records_to_embed:
             print(f"Adding {len(records_to_embed)} images...")
-            total_added = _upsert_records_with_store(
+            total_added, total_skipped, cancelled = _upsert_records_with_store(
                 db_path_str,
                 records_to_embed,
                 collection,
@@ -252,16 +280,21 @@ def process_images(
                 device,
                 batch_size_param,
                 progress_callback,
+                cancel_event=cancel_event,
             )
         _emit_progress(
-            progress_callback, "all_batches_done", total_successfully_added=total_added
+            progress_callback,
+            "all_batches_done",
+            total_successfully_added=total_added,
+            total_skipped=total_skipped,
+            cancelled=cancelled,
         )
 
-        if total_added == 0 and total_deleted == 0:
+        if total_added == 0 and total_deleted == 0 and not cancelled:
             print("Database is up to date")
         else:
             print(f"Update complete: {total_added} added, {total_deleted} deleted")
-        return total_added, total_deleted
+        return total_added, total_deleted, total_skipped, cancelled
 
 
 def db_add_folders(
@@ -273,13 +306,14 @@ def db_add_folders(
     device: torch.device,
     batch_size: int,
     progress_callback=None,
-):
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, int, bool]:
     start_time = time.time()
     migrate_legacy_db(db_path_str, collection_obj)
     store = IndexStore(db_path_str)
     before_folders = set(store.list_folders())
 
-    process_images(
+    added, skipped, cancelled = process_images(
         folders_to_process,
         collection_obj,
         mode="add",
@@ -289,6 +323,7 @@ def db_add_folders(
         progress_callback=progress_callback,
         batch_size_param=batch_size,
         db_path_str=db_path_str,
+        cancel_event=cancel_event,
     )
 
     folders = store.list_folders()
@@ -305,7 +340,11 @@ def db_add_folders(
         progress_callback,
         "add_folder_completed",
         duration_seconds=(end_time - start_time),
+        total_successfully_added=added,
+        total_skipped=skipped,
+        cancelled=cancelled,
     )
+    return added, skipped, cancelled
 
 
 def db_update_indexed_folders(
@@ -316,15 +355,16 @@ def db_update_indexed_folders(
     device: torch.device,
     batch_size: int,
     progress_callback=None,
-) -> tuple[int, int]:
-    """Rescan indexed folders; returns (added_or_updated, removed) counts."""
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, int, int, bool]:
+    """Rescan indexed folders; returns (added_or_updated, removed, skipped, cancelled)."""
     start_time = time.time()
     migrate_legacy_db(db_path_str, collection_obj)
     store = IndexStore(db_path_str)
     indexed_folders = store.list_folders()
-    added, removed = 0, 0
+    added, removed, skipped, cancelled = 0, 0, 0, False
     if indexed_folders:
-        added, removed = process_images(
+        added, removed, skipped, cancelled = process_images(
             indexed_folders,
             collection_obj,
             mode="update",
@@ -334,13 +374,14 @@ def db_update_indexed_folders(
             progress_callback=progress_callback,
             batch_size_param=batch_size,
             db_path_str=db_path_str,
+            cancel_event=cancel_event,
         )
         write_indexed_folders_mirror(db_path_str, store.list_folders())
     else:
         print("Index empty - nothing to update")
     end_time = time.time()
     print(f"Update completed in {(end_time - start_time):.2f}s")
-    return added, removed
+    return added, removed, skipped, cancelled
 
 
 def db_delete_folder(
@@ -349,7 +390,12 @@ def db_delete_folder(
     start_time = time.time()
     migrate_legacy_db(db_path_str, collection_obj)
     store = IndexStore(db_path_str)
-    action_taken, media_ids = store.delete_folder(folder_to_delete_str)
+    action_taken, media_ids, reassigned = store.delete_folder(folder_to_delete_str)
+    if reassigned:
+        try:
+            update_media_folder_metadata(collection_obj, reassigned)
+        except Exception as e:
+            print(f"Error updating reassigned media metadata: {e}")
     if media_ids:
         _delete_chroma_ids(collection_obj, media_ids)
         print(f"Successfully removed {len(media_ids)} images from database")
@@ -361,12 +407,6 @@ def db_delete_folder(
     end_time = time.time()
     print(f"Delete folder completed in {(end_time - start_time):.2f}s")
     return action_taken
-
-
-def ensure_file_exists(filepath):
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    if not os.path.isfile(filepath):
-        open(filepath, "a").close()
 
 
 if __name__ == "__main__":

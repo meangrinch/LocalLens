@@ -1,10 +1,12 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
 
 from index_store import (
     IndexStore,
+    batched,
     build_media_record,
     canonical_path,
     kept_frame_rows,
@@ -12,7 +14,11 @@ from index_store import (
     scan_media_paths,
     write_media_embeddings,
 )
-from model_utils import extract_features, frame_distinct_threshold
+from model_utils import (
+    embed_prepared_batch,
+    frame_distinct_threshold,
+    prepare_image_batch,
+)
 
 
 def fetch_embeddings_from_db(
@@ -40,37 +46,82 @@ def fetch_embeddings_from_db(
     }
 
 
+def _emit_progress(progress_callback, stage: str, **kwargs) -> None:
+    if progress_callback:
+        progress_callback(stage, **kwargs)
+
+
 def compute_embeddings(
     image_paths: list[str],
     model,
     processor,
     device: torch.device | str,
     batch_size: int,
+    progress_callback=None,
 ) -> tuple[np.ndarray, list[str]]:
-    """Compute normalized embeddings in batches; returns one row and path per frame."""
+    """Compute normalized embeddings in prefetched batches; returns one row and path per frame."""
     if not image_paths:
         return np.empty((0, 0), dtype=np.float32), []
 
     all_embeddings: list[np.ndarray] = []
     all_paths: list[str] = []
-
+    batch_groups = list(batched(image_paths, batch_size))
     total = len(image_paths)
-    for batch_index in range(0, total, batch_size):
-        batch_paths = image_paths[batch_index : batch_index + batch_size]
-        try:
-            batch_embeds, processed_paths = extract_features(
-                batch_paths,
-                model,
-                processor,
-                device,
-            )
-        except Exception as e:
-            print(f"Error embedding batch starting at {batch_index}: {e}")
-            continue
+    completed = 0
 
-        if processed_paths and batch_embeds.size > 0:
-            all_embeddings.append(batch_embeds.astype(np.float32, copy=False))
-            all_paths.extend(processed_paths)
+    def _prepare(batch_paths):
+        try:
+            return prepare_image_batch(batch_paths, processor), None
+        except Exception as e:
+            return None, e
+
+    with ThreadPoolExecutor(max_workers=1) as prepare_executor:
+        prepare_future = prepare_executor.submit(_prepare, batch_groups[0])
+
+        for batch_index, batch_paths in enumerate(batch_groups):
+            prepared, prepare_error = prepare_future.result()
+            if batch_index + 1 < len(batch_groups):
+                prepare_future = prepare_executor.submit(
+                    _prepare, batch_groups[batch_index + 1]
+                )
+
+            completed += len(batch_paths)
+            if prepare_error is not None:
+                print(
+                    f"Error embedding batch starting at {batch_index * batch_size}: {prepare_error}"
+                )
+                _emit_progress(
+                    progress_callback, "embedding", completed=completed, total=total
+                )
+                continue
+
+            inputs, processed_paths = prepared
+            if not processed_paths or inputs is None:
+                _emit_progress(
+                    progress_callback, "embedding", completed=completed, total=total
+                )
+                continue
+
+            try:
+                batch_embeds = embed_prepared_batch(
+                    inputs, model, device, max_batch=batch_size
+                )
+            except Exception as e:
+                print(
+                    f"Error embedding batch starting at {batch_index * batch_size}: {e}"
+                )
+                _emit_progress(
+                    progress_callback, "embedding", completed=completed, total=total
+                )
+                continue
+
+            if batch_embeds.size > 0:
+                all_embeddings.append(batch_embeds.astype(np.float32, copy=False))
+                all_paths.extend(processed_paths)
+
+            _emit_progress(
+                progress_callback, "embedding", completed=completed, total=total
+            )
 
     if not all_embeddings:
         return np.empty((0, 0), dtype=np.float32), []
@@ -110,22 +161,24 @@ def find_similar_pairs(
     row_file = torch.tensor(row_files, device=device)
     num_frames = E.shape[0]
     candidates = set()
-    for row_start in range(0, num_frames, block_size):
-        row_end = min(row_start + block_size, num_frames)
-        # Only columns at or after this block: the lower triangle is redundant. Tiling
-        # them keeps each similarity block small however large the library is.
-        for col_start in range(row_start, num_frames, col_block_size):
-            col_end = min(col_start + col_block_size, num_frames)
-            sim_block = E[row_start:row_end] @ E[col_start:col_end].T
-            rows, cols = torch.nonzero(sim_block >= threshold, as_tuple=True)
-            rows, cols = rows + row_start, cols + col_start
-            upper = cols > rows
-            file_a, file_b = row_file[rows[upper]], row_file[cols[upper]]
-            cross = file_a != file_b
-            pairs = torch.stack(
-                [torch.minimum(file_a, file_b), torch.maximum(file_a, file_b)], dim=1
-            )[cross]
-            candidates.update(map(tuple, pairs.unique(dim=0).tolist()))
+    with torch.no_grad():
+        for row_start in range(0, num_frames, block_size):
+            row_end = min(row_start + block_size, num_frames)
+            # Only columns at or after this block: the lower triangle is redundant. Tiling
+            # them keeps each similarity block small however large the library is.
+            for col_start in range(row_start, num_frames, col_block_size):
+                col_end = min(col_start + col_block_size, num_frames)
+                sim_block = E[row_start:row_end] @ E[col_start:col_end].T
+                rows, cols = torch.nonzero(sim_block >= threshold, as_tuple=True)
+                rows, cols = rows + row_start, cols + col_start
+                upper = cols > rows
+                file_a, file_b = row_file[rows[upper]], row_file[cols[upper]]
+                cross = file_a != file_b
+                pairs = torch.stack(
+                    [torch.minimum(file_a, file_b), torch.maximum(file_a, file_b)],
+                    dim=1,
+                )[cross]
+                candidates.update(map(tuple, pairs.unique(dim=0).tolist()))
 
     # Rescore on CPU: these matrices are at most N_FRAMES square, and a GPU sync per
     # pair is ~100x slower when many files share a frame (fades, title cards).
@@ -154,6 +207,7 @@ def find_duplicates_in_folder(
     active_chroma_client,
     db_path: str,
     device: torch.device | str,
+    progress_callback=None,
 ) -> list[tuple[float, str, str]]:
     """Find duplicate pairs in a folder using the active model and ChromaDB."""
     return find_duplicates_in_folders(
@@ -166,6 +220,7 @@ def find_duplicates_in_folder(
         active_chroma_client=active_chroma_client,
         db_path=db_path,
         device=device,
+        progress_callback=progress_callback,
     )
 
 
@@ -179,8 +234,10 @@ def find_duplicates_in_folders(
     active_chroma_client,
     db_path: str,
     device: torch.device | str,
+    progress_callback=None,
 ) -> list[tuple[float, str, str]]:
     """Find duplicate pairs across one or more folders."""
+    _emit_progress(progress_callback, "scanning")
     directories = [
         canonical_path(folder_path)
         for folder_path in folder_paths
@@ -215,16 +272,22 @@ def find_duplicates_in_folders(
     if len(records) < 2:
         return []
 
-    media_ids = [record.media_id for record in records]
-    frames_by_id = fetch_embeddings_from_db(collection, media_ids, batch_size=1000)
+    _emit_progress(progress_callback, "loading_embeddings", total=len(records))
+    stale_ids = {r.media_id for r in store.records_needing_embedding(records)}
+    fresh_ids = [r.media_id for r in records if r.media_id not in stale_ids]
+    frames_by_id = fetch_embeddings_from_db(collection, fresh_ids, batch_size=1000)
     missing_records = [r for r in records if r.media_id not in frames_by_id]
     if missing_records:
+        _emit_progress(
+            progress_callback, "embedding", completed=0, total=len(missing_records)
+        )
         miss_embeddings, miss_processed = compute_embeddings(
             image_paths=[record.path for record in missing_records],
             model=active_model,
             processor=active_processor,
             device=device,
             batch_size=batch_size,
+            progress_callback=progress_callback,
         )
         if miss_embeddings.size > 0 and len(miss_processed) > 0:
             frame_threshold = frame_distinct_threshold(active_model)
@@ -241,6 +304,7 @@ def find_duplicates_in_folders(
                     miss_embeddings,
                     miss_processed,
                     frame_threshold,
+                    kept,
                 )
                 store.upsert_media_records(miss_records)
             except Exception as e:
@@ -254,6 +318,7 @@ def find_duplicates_in_folders(
     owners = [r.path for r in present for _ in frames_by_id[r.media_id]]
 
     print(f"Processing {len(present)} candidates from DB (Duplicates)")
+    _emit_progress(progress_callback, "comparing", total=len(present))
 
     pairs = find_similar_pairs(
         embeddings,
@@ -262,6 +327,7 @@ def find_duplicates_in_folders(
         block_size=block_size,
         device=device,
     )
+    _emit_progress(progress_callback, "done", pairs=len(pairs))
 
     return pairs
 
