@@ -91,39 +91,39 @@ FALLBACK_COMBINED_THRESHOLD = 0.55
 FALLBACK_IMAGE_ONLY_THRESHOLD = 0.70
 FALLBACK_DUPLICATE_THRESHOLD = 0.97
 MODEL_CONFIDENCE_DEFAULTS = {
-    # Cosine thresholds per max_soft_tokens; each passes the same share of non-matches
-    # as SigLIP's defaults on screenshot and anime test sets (mean of the two; the
-    # stricter for duplicates). 560 and 1120 are estimated from a 50-image subset.
+    # Cosine search thresholds per max_soft_tokens; each passes the same share of
+    # non-matches as SigLIP's defaults on screenshot and anime test sets (mean of
+    # the two). 560 and 1120 are estimated from a 50-image subset.
     "google/embeddinggemma-2": {
         70: {
             "text_thresh": 0.65,
             "combined_thresh": 0.79,
             "image_only_thresh": 0.85,
-            "duplicate_thresh": 0.95,
+            "duplicate_thresh": 0.97,
         },
         140: {
             "text_thresh": 0.64,
             "combined_thresh": 0.78,
             "image_only_thresh": 0.84,
-            "duplicate_thresh": 0.94,
+            "duplicate_thresh": 0.97,
         },
         280: {
             "text_thresh": 0.62,
             "combined_thresh": 0.76,
             "image_only_thresh": 0.81,
-            "duplicate_thresh": 0.92,
+            "duplicate_thresh": 0.97,
         },
         560: {
             "text_thresh": 0.62,
             "combined_thresh": 0.75,
             "image_only_thresh": 0.80,
-            "duplicate_thresh": 0.91,
+            "duplicate_thresh": 0.97,
         },
         1120: {
             "text_thresh": 0.62,
             "combined_thresh": 0.76,
             "image_only_thresh": 0.82,
-            "duplicate_thresh": 0.91,
+            "duplicate_thresh": 0.97,
         },
     },
     "google/siglip2-so400m-patch14-384": {
