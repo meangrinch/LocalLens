@@ -71,7 +71,7 @@ from search import (
     search,
 )
 
-__version__ = "1.8.1"
+__version__ = "1.9.0"
 
 AVAILABLE_MODELS = [
     "google/embeddinggemma-2",
