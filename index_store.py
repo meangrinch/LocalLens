@@ -1,11 +1,12 @@
 import ctypes
 import hashlib
 import os
-import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -59,18 +60,252 @@ class MediaRecord:
 
     def to_metadata(self) -> dict:
         return {
-            "schema_version": INDEX_SCHEMA_VERSION,
             "media_id": self.media_id,
-            "path": self.path,
-            "path_key": self.path_key,
             "folder_id": self.folder_id,
-            "folder_path": self.folder_path,
-            "folder_key": self.folder_key,
-            "relative_path": self.relative_path,
-            "media_type": self.media_type,
-            "mtime": self.mtime,
-            "size": self.size,
         }
+
+
+@dataclass(frozen=True)
+class CompactResult:
+    before_bytes: int
+    after_bytes: int
+    live_records: int
+    dropped_orphans: int
+
+    @property
+    def saved_bytes(self) -> int:
+        return max(0, self.before_bytes - self.after_bytes)
+
+
+def format_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+def _is_chroma_segment_dir(parent_dir: str, entry: str) -> bool:
+    full = os.path.join(parent_dir, entry)
+    if not os.path.isdir(full) or entry.startswith(".") or entry == "thumbnails":
+        return False
+    if os.path.exists(os.path.join(full, "header.bin")) or os.path.exists(
+        os.path.join(full, "data_level0.bin")
+    ):
+        return True
+    try:
+        uuid.UUID(entry)
+        return True
+    except ValueError:
+        return False
+
+
+def _chroma_artifacts(db_path: str) -> list[str]:
+    """Filenames and HNSW segment dir names owned by ChromaDB inside `db_path`."""
+    if not os.path.isdir(db_path):
+        return []
+    sqlite_names = {"chroma.sqlite3", "chroma.sqlite3-wal", "chroma.sqlite3-shm"}
+    artifacts = []
+    for entry in sorted(os.listdir(db_path)):
+        full = os.path.join(db_path, entry)
+        if (
+            entry in sqlite_names
+            and os.path.isfile(full)
+            or _is_chroma_segment_dir(db_path, entry)
+        ):
+            artifacts.append(entry)
+    return artifacts
+
+
+def db_size_bytes(db_path: str) -> int:
+    """Total disk usage of ChromaDB and `index.sqlite` in `db_path` (excludes thumbnails)."""
+    if not db_path or not os.path.isdir(db_path):
+        return 0
+    total = 0
+    for name in _chroma_artifacts(db_path):
+        full = os.path.join(db_path, name)
+        if os.path.isfile(full):
+            with suppress(OSError):
+                total += os.path.getsize(full)
+        elif os.path.isdir(full):
+            for root, _, files in os.walk(full):
+                for fname in files:
+                    with suppress(OSError):
+                        total += os.path.getsize(os.path.join(root, fname))
+    for name in (
+        INDEX_DB_FILENAME,
+        f"{INDEX_DB_FILENAME}-wal",
+        f"{INDEX_DB_FILENAME}-shm",
+    ):
+        full = os.path.join(db_path, name)
+        if os.path.isfile(full):
+            with suppress(OSError):
+                total += os.path.getsize(full)
+    return total
+
+
+def _vacuum_sqlite(sqlite_path: str) -> None:
+    if not os.path.isfile(sqlite_path):
+        return
+    conn = sqlite3.connect(sqlite_path, timeout=30.0)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+
+
+def compact_db(
+    db_path: str,
+    client=None,
+    progress_callback=None,
+    batch_size: int = 2000,
+):
+    """Rebuilds ChromaDB from stored embeddings, strips legacy fields, and vacuums SQLite.
+
+    Closes `client` before swapping files (required on Windows to release HNSW handles)
+    and returns `(new_client, CompactResult)`.
+    """
+    import chromadb
+
+    db_dir = canonical_path(db_path)
+    tmp_dir = os.path.join(db_dir, ".compact_tmp")
+    backup_dir = os.path.join(db_dir, ".compact_backup")
+
+    if os.path.exists(backup_dir) and not os.path.exists(
+        os.path.join(db_dir, "chroma.sqlite3")
+    ):
+        raise RuntimeError(
+            f"Previous compaction backup found at '{backup_dir}' without chroma.sqlite3; "
+            "restore it manually before compacting again."
+        )
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir)
+
+    start_time = time.perf_counter()
+    print(f"Compacting database: {db_dir}")
+    before_bytes = db_size_bytes(db_dir)
+    store = IndexStore(db_dir)
+
+    owns_client = client is None
+    src_client = chromadb.PersistentClient(path=db_dir) if owns_client else client
+    dst_client = None
+    live_records = 0
+    dropped_orphans = 0
+
+    try:
+        col_src = src_client.get_or_create_collection(
+            name="images", metadata={"hnsw:space": "cosine"}
+        )
+        migrate_legacy_db(db_dir, col_src)
+        store.reassign_nested_media()
+        folder_by_media = store.folder_id_map()
+        collection_meta = dict(col_src.metadata or {"hnsw:space": "cosine"})
+
+        os.makedirs(tmp_dir, exist_ok=True)
+        dst_client = chromadb.PersistentClient(path=tmp_dir)
+        col_dst = dst_client.create_collection(name="images", metadata=collection_meta)
+
+        total = col_src.count()
+        processed = 0
+        for offset in range(0, total, batch_size):
+            batch = col_src.get(
+                limit=batch_size,
+                offset=offset,
+                include=["embeddings"],
+            )
+            ids = batch.get("ids") or []
+            embeddings = batch.get("embeddings")
+            if not ids or embeddings is None:
+                break
+
+            keep_ids: list[str] = []
+            keep_indices: list[int] = []
+            keep_metas: list[dict] = []
+            for idx, chroma_id in enumerate(ids):
+                media_id, _ = parse_chroma_id(chroma_id)
+                folder_id = folder_by_media.get(media_id)
+                if folder_id is None:
+                    dropped_orphans += 1
+                    continue
+                keep_ids.append(chroma_id)
+                keep_indices.append(idx)
+                keep_metas.append({"media_id": media_id, "folder_id": folder_id})
+
+            if keep_ids:
+                emb_array = np.asarray(embeddings, dtype=np.float32)[keep_indices]
+                col_dst.add(
+                    ids=keep_ids,
+                    embeddings=emb_array,
+                    metadatas=keep_metas,
+                )
+                live_records += len(keep_ids)
+
+            processed += len(ids)
+            if progress_callback:
+                progress_callback(processed, total)
+
+        dst_client.close()
+        dst_client = None
+        _vacuum_sqlite(os.path.join(tmp_dir, "chroma.sqlite3"))
+    except Exception:
+        if dst_client is not None:
+            with suppress(Exception):
+                dst_client.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if owns_client:
+            with suppress(Exception):
+                src_client.close()
+        raise
+
+    src_client.close()
+
+    moved_old: list[str] = []
+    moved_new: list[str] = []
+    os.makedirs(backup_dir, exist_ok=True)
+    try:
+        for name in _chroma_artifacts(db_dir):
+            shutil.move(os.path.join(db_dir, name), os.path.join(backup_dir, name))
+            moved_old.append(name)
+        for name in _chroma_artifacts(tmp_dir):
+            shutil.move(os.path.join(tmp_dir, name), os.path.join(db_dir, name))
+            moved_new.append(name)
+    except Exception:
+        for name in reversed(moved_new):
+            src = os.path.join(db_dir, name)
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(tmp_dir, name))
+        for name in reversed(moved_old):
+            src = os.path.join(backup_dir, name)
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(db_dir, name))
+        with suppress(OSError):
+            os.rmdir(backup_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    store.vacuum()
+
+    after_bytes = db_size_bytes(db_dir)
+    result = CompactResult(
+        before_bytes=before_bytes,
+        after_bytes=after_bytes,
+        live_records=live_records,
+        dropped_orphans=dropped_orphans,
+    )
+    elapsed = time.perf_counter() - start_time
+    orphans_note = f", dropped {dropped_orphans:,} orphans" if dropped_orphans else ""
+    print(
+        f"Compacted {live_records:,} records in {elapsed:.2f}s: "
+        f"{format_bytes(before_bytes)} -> {format_bytes(after_bytes)} "
+        f"(saved {format_bytes(result.saved_bytes)}){orphans_note}"
+    )
+    new_client = chromadb.PersistentClient(path=db_dir)
+    return new_client, result
 
 
 def canonical_path(path: str) -> str:
@@ -91,6 +326,14 @@ def folder_id_for_path(folder_path: str) -> str:
 
 def media_id_for_path(media_path: str) -> str:
     return stable_id(path_key(media_path))
+
+
+def parse_chroma_id(chroma_id: str) -> tuple[str, int]:
+    """Splits a Chroma record ID (`media_id` or `media_id:frame`) into `(media_id, frame)`."""
+    media_id, sep, frame_str = chroma_id.rpartition(":")
+    if sep and frame_str.isdigit():
+        return media_id, int(frame_str)
+    return chroma_id, 0
 
 
 def is_media_file(path: str) -> bool:
@@ -228,27 +471,24 @@ def delete_media_embeddings(collection, media_ids: list[str]) -> None:
 
 
 def update_media_folder_metadata(collection, records: list[MediaRecord]) -> None:
-    """Updates folder metadata on existing Chroma records (all frames) after reassignment."""
+    """Updates folder_id metadata on existing Chroma records (all frames) after reassignment."""
     if not records:
         return
     records_by_id = {record.media_id: record for record in records}
     for batch in batched(list(records_by_id.keys()), 500):
         existing = collection.get(
             where={"media_id": {"$in": batch}},
-            include=["metadatas"],
+            include=[],
         )
         ids = existing.get("ids") or []
-        metadatas = existing.get("metadatas") or []
         update_ids, update_metadatas = [], []
-        for chroma_id, meta in zip(ids, metadatas):
-            meta = meta or {}
-            record = records_by_id.get(meta.get("media_id"))
+        for chroma_id in ids:
+            media_id, _ = parse_chroma_id(chroma_id)
+            record = records_by_id.get(media_id)
             if record is None:
                 continue
             update_ids.append(chroma_id)
-            update_metadatas.append(
-                {**record.to_metadata(), "frame": meta.get("frame", 0)}
-            )
+            update_metadatas.append(record.to_metadata())
         if update_ids:
             collection.update(ids=update_ids, metadatas=update_metadatas)
 
@@ -299,20 +539,19 @@ def write_media_embeddings(
         return []
 
     delete_media_embeddings(collection, [record.media_id for record in written])
-    ids, kept_rows, documents, metadatas = [], [], [], []
+    ids, kept_rows, metadatas = [], [], []
     for record in written:
         kept = kept_by_id[record.media_id]
+        meta = record.to_metadata()
         for frame, row in enumerate(kept):
             ids.append(
                 record.media_id if len(kept) == 1 else f"{record.media_id}:{frame}"
             )
             kept_rows.append(row)
-            documents.append(record.path)
-            metadatas.append({**record.to_metadata(), "frame": frame})
+            metadatas.append(meta)
     collection.add(
         ids=ids,
         embeddings=embeddings[kept_rows],
-        documents=documents,
         metadatas=metadatas,
     )
     return written
@@ -457,6 +696,83 @@ class IndexStore:
             return None
         matching.sort(key=lambda item: len(path_key(item)), reverse=True)
         return matching[0]
+
+    def folder_ids_under(self, folder_path: str) -> list[str]:
+        """Folder IDs of every indexed folder equal to or nested under `folder_path`."""
+        return [
+            folder_id_for_path(folder)
+            for folder in self.list_folders()
+            if is_path_under_folder(folder, folder_path)
+        ]
+
+    def reassign_nested_media(self) -> list[MediaRecord]:
+        """Assigns each media row to its most specific enclosing indexed folder."""
+        now = time.time()
+        reassigned: list[MediaRecord] = []
+        with self.connect() as conn:
+            folder_rows = conn.execute(
+                "SELECT folder_id, path, path_key FROM folders"
+            ).fetchall()
+            if len(folder_rows) < 2:
+                return []
+            ordered = sorted(
+                folder_rows, key=lambda row: len(row["path_key"]), reverse=True
+            )
+            folder_keys = [row["path_key"] for row in ordered]
+            updates = []
+            for idx, frow in enumerate(ordered):
+                fkey = frow["path_key"]
+                # Only nested folders (those with a shorter ancestor folder) can claim rows.
+                has_ancestor = any(
+                    is_path_under_folder(fkey, other)
+                    for other in folder_keys[idx + 1 :]
+                )
+                if not has_ancestor:
+                    continue
+                prefix = fkey.rstrip(os.sep) + os.sep
+                rows = conn.execute(
+                    """
+                    SELECT * FROM media
+                    WHERE substr(path_key, 1, ?) = ?
+                      AND length(folder_key) < ?
+                    """,
+                    (len(prefix), prefix, len(fkey)),
+                ).fetchall()
+                for row in rows:
+                    updated = MediaRecord(
+                        media_id=row["media_id"],
+                        path=row["path"],
+                        path_key=row["path_key"],
+                        folder_id=frow["folder_id"],
+                        folder_path=frow["path"],
+                        folder_key=fkey,
+                        relative_path=relative_caption(row["path"], frow["path"]),
+                        media_type=row["media_type"],
+                        mtime=row["mtime"],
+                        size=row["size"],
+                    )
+                    reassigned.append(updated)
+                    updates.append(
+                        (
+                            updated.folder_id,
+                            updated.folder_path,
+                            updated.folder_key,
+                            updated.relative_path,
+                            now,
+                            updated.media_id,
+                        )
+                    )
+            if updates:
+                conn.executemany(
+                    """
+                    UPDATE media
+                    SET folder_id = ?, folder_path = ?, folder_key = ?,
+                        relative_path = ?, updated_at = ?
+                    WHERE media_id = ?
+                    """,
+                    updates,
+                )
+        return reassigned
 
     def upsert_media_records(self, records: list[MediaRecord]) -> None:
         if not records:
@@ -664,6 +980,14 @@ class IndexStore:
                 )
         return bool(folder_row or rows), deleted_ids, reassigned
 
+    def folder_id_map(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT media_id, folder_id FROM media").fetchall()
+            return {row["media_id"]: row["folder_id"] for row in rows}
+
+    def vacuum(self) -> None:
+        _vacuum_sqlite(self.sqlite_path)
+
     def sample_media(
         self, limit: int, folder_path: str | None = None
     ) -> list[MediaRecord]:
@@ -819,32 +1143,18 @@ def write_indexed_folders_mirror(db_path: str, folders: list[str]) -> None:
         handle.write("\n".join(folders))
 
 
-def query_filter_for_folder(folder_path: str | None) -> dict:
-    """Chroma query kwargs limiting results to media under `folder_path`.
-
-    Matches on the stored path (the document) rather than folder_id, so files owned
-    by an enclosing indexed folder are included.
-    """
+def query_filter_for_folder(
+    folder_path: str | None, store: IndexStore | None = None
+) -> dict:
+    """Chroma query kwargs limiting results to media under `folder_path`."""
     if not folder_path or folder_path == "All":
         return {}
-    pattern = "^" + re.escape(canonical_path(folder_path).rstrip(os.sep) + os.sep)
-    if os.name == "nt":
-        pattern = "(?i)" + pattern  # case-insensitive, like path_key
-    return {"where_document": {"$regex": pattern}}
-
-
-def path_and_caption_from_result(
-    document: str | None, metadata: dict | None
-) -> tuple[str, str]:
-    metadata = metadata or {}
-    path = metadata.get("path") or document or ""
-    folder_path = metadata.get("folder_path")
-    caption = (
-        relative_caption(path, folder_path)
-        if folder_path
-        else metadata.get("relative_path") or os.path.basename(path)
-    )
-    return path, caption
+    folder_ids = store.folder_ids_under(folder_path) if store is not None else []
+    if not folder_ids:
+        folder_ids = [folder_id_for_path(folder_path)]
+    if len(folder_ids) == 1:
+        return {"where": {"folder_id": folder_ids[0]}}
+    return {"where": {"folder_id": {"$in": folder_ids}}}
 
 
 def migrate_legacy_db(db_path: str, collection, batch_size: int = 500) -> int:
@@ -886,7 +1196,6 @@ def migrate_legacy_db(db_path: str, collection, batch_size: int = 500) -> int:
         metadatas = result.get("metadatas") or []
         records = []
         new_ids = []
-        new_documents = []
         new_embeddings = []
         new_metadatas = []
         legacy_ids = []
@@ -906,7 +1215,6 @@ def migrate_legacy_db(db_path: str, collection, batch_size: int = 500) -> int:
             if embedding is None:
                 continue
             new_ids.append(record.media_id)
-            new_documents.append(record.path)
             new_embeddings.append(embedding)
             new_metadatas.append(record.to_metadata())
             legacy_ids.append(chroma_id)
@@ -917,7 +1225,6 @@ def migrate_legacy_db(db_path: str, collection, batch_size: int = 500) -> int:
             collection.upsert(
                 ids=new_ids,
                 embeddings=new_embeddings,
-                documents=new_documents,
                 metadatas=new_metadatas,
             )
             ids_to_delete.extend(legacy_ids)
@@ -979,14 +1286,7 @@ def get_media_file_info(
         size = 0
         mtime = 0
 
-    if size >= 1024 * 1024 * 1024:
-        size_str = f"{size / (1024 * 1024 * 1024):.2f} GB"
-    elif size >= 1024 * 1024:
-        size_str = f"{size / (1024 * 1024):.2f} MB"
-    elif size >= 1024:
-        size_str = f"{size / 1024:.1f} KB"
-    else:
-        size_str = f"{size} B"
+    size_str = format_bytes(size)
 
     try:
         mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))

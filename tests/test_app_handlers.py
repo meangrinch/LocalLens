@@ -99,3 +99,33 @@ def test_failed_model_load_does_not_bake_stale_soft_tokens_into_db_path(monkeypa
     result = next(gen)
     new_db_path = result[1]
     assert not new_db_path.endswith("_140")
+
+
+def test_compact_db_handler_guards_unloaded_and_replaces_client(tmp_path, monkeypatch):
+    from index_store import CompactResult
+
+    # Unloaded DB path returns the existing client untouched.
+    sentinel = object()
+    assert app.handle_compact_db_button_click(None, sentinel) is sentinel
+
+    # Loaded DB delegates to compact_db and returns the fresh client.
+    old_client = MagicMock()
+    new_client = MagicMock()
+    seen = {}
+
+    def fake_compact(db_path, client=None, progress_callback=None):
+        seen["db_path"] = db_path
+        seen["client"] = client
+        if progress_callback:
+            progress_callback(10, 10)
+        return new_client, CompactResult(
+            before_bytes=10 * 1024 * 1024,
+            after_bytes=4 * 1024 * 1024,
+            live_records=10,
+            dropped_orphans=0,
+        )
+
+    monkeypatch.setattr(app, "compact_db", fake_compact)
+    returned = app.handle_compact_db_button_click(str(tmp_path), old_client)
+    assert returned is new_client
+    assert seen == {"db_path": str(tmp_path), "client": old_client}

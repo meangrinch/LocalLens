@@ -9,6 +9,7 @@ from build_db import db_delete_folder
 from index_store import (
     IndexStore,
     build_media_record,
+    folder_id_for_path,
     is_media_file,
     write_media_embeddings,
 )
@@ -72,7 +73,10 @@ def test_delete_parent_folder_reassigns_nested_folder_media(tmp_path):
 
     chroma_rows = collection.get(include=["metadatas"])
     assert len(chroma_rows["ids"]) == 1
-    assert chroma_rows["metadatas"][0]["folder_path"] == child
+    assert chroma_rows["metadatas"][0] == {
+        "media_id": records[1].media_id,
+        "folder_id": folder_id_for_path(child),
+    }
 
 
 def test_delete_child_folder_reassigns_media_to_parent(tmp_path):
@@ -102,9 +106,10 @@ def test_delete_child_folder_reassigns_media_to_parent(tmp_path):
     remaining = store.get_media_by_folder(parent)
     assert [r.path for r in remaining] == [inner_img]
     assert collection.count() == 1
-    assert (
-        collection.get(include=["metadatas"])["metadatas"][0]["folder_path"] == parent
-    )
+    assert collection.get(include=["metadatas"])["metadatas"][0] == {
+        "media_id": record.media_id,
+        "folder_id": folder_id_for_path(parent),
+    }
 
 
 def test_sqlite_uses_wal_and_supports_jfif_tiff(tmp_path):

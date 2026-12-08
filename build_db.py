@@ -13,9 +13,11 @@ from index_store import (
     batched,
     build_media_records,
     canonical_path,
+    compact_db,
     delete_media_embeddings,
     migrate_legacy_db,
     open_images_collection,
+    path_key,
     update_media_folder_metadata,
     write_indexed_folders_mirror,
     write_media_embeddings,
@@ -183,13 +185,24 @@ def process_images(
 
     if mode == "add":
         print(f"Adding folders: {', '.join(folders)}")
-        records_by_id = {}
+        valid_folders = []
         for folder_arg in folders:
             folder_path = canonical_path(folder_arg)
             if not os.path.isdir(folder_path):
                 print(f"Warning: Folder not found: {folder_path}")
                 continue
             store.upsert_folder(folder_path)
+            valid_folders.append(folder_path)
+
+        reassigned = store.reassign_nested_media()
+        if reassigned:
+            update_media_folder_metadata(collection, reassigned)
+
+        records_by_id = {}
+        # Most specific folder wins when nested folders are added together.
+        for folder_path in sorted(
+            valid_folders, key=lambda f: len(path_key(f)), reverse=True
+        ):
             folder_records = build_media_records(folder_path)
             for record in store.records_needing_embedding(folder_records):
                 records_by_id.setdefault(record.media_id, record)
@@ -238,10 +251,18 @@ def process_images(
     elif mode == "update":
         print("Updating database...")
         total_deleted = 0
-        records_by_id = {}
-        for folder_arg in folders:
-            folder_path = canonical_path(folder_arg)
+        canonical_folders = [canonical_path(folder_arg) for folder_arg in folders]
+        for folder_path in canonical_folders:
             store.upsert_folder(folder_path)
+        reassigned = store.reassign_nested_media()
+        if reassigned:
+            update_media_folder_metadata(collection, reassigned)
+
+        records_by_id = {}
+        # Most specific folder wins when nested folders overlap.
+        for folder_path in sorted(
+            canonical_folders, key=lambda f: len(path_key(f)), reverse=True
+        ):
             if not os.path.isdir(folder_path):
                 print(f"Warning: Indexed folder not found: {folder_path}")
                 continue
@@ -257,7 +278,6 @@ def process_images(
                 store.delete_media_ids(stale_ids)
                 total_deleted += len(stale_ids)
 
-            # Nested indexed folders yield the same file twice; the outer folder wins.
             for record in store.records_needing_embedding(filesystem_records):
                 records_by_id.setdefault(record.media_id, record)
 
@@ -409,13 +429,12 @@ def db_delete_folder(
     return action_taken
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Index image folders for a specific model and database."
     )
     parser.add_argument(
         "--model_path",
-        required=True,
         help="Hugging Face ID or local path (e.g., 'google/siglip2-so400m-patch16-512')",
     )
     parser.add_argument(
@@ -439,6 +458,11 @@ if __name__ == "__main__":
         help="Folder path to remove from the index and database.",
     )
     parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Rebuild ChromaDB from stored embeddings and vacuum SQLite to reclaim disk space.",
+    )
+    parser.add_argument(
         "--batch_size", type=int, default=16, help="Batch size for adding images to DB."
     )
     parser.add_argument(
@@ -448,22 +472,46 @@ if __name__ == "__main__":
         help="Image detail for EmbeddingGemma 2 (default 280). Each value needs its own "
         "--db_path, e.g. 'img_db/embeddinggemma_2_140'.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    needs_model = bool(args.add or args.update)
+    if needs_model and not args.model_path:
+        parser.error("--model_path is required with --add or --update.")
+    if not (args.add or args.update or args.delete_folder or args.compact):
+        print("No action specified (--add, --update, --delete_folder, or --compact)")
+        return
 
     os.makedirs(args.db_path, exist_ok=True)
 
-    model, processor = load_model_and_processor(
-        args.model_path, device, dtype, args.max_soft_tokens
-    )
+    if args.compact and not (args.add or args.update or args.delete_folder):
+        new_client, _ = compact_db(args.db_path)
+        new_client.close()
+        return
+
+    model, processor = (None, None)
+    if needs_model:
+        model, processor = load_model_and_processor(
+            args.model_path, device, dtype, args.max_soft_tokens
+        )
 
     print(f"Initializing ChromaDB: {args.db_path}")
     client = chromadb.PersistentClient(path=args.db_path)
 
     try:
-        collection = open_images_collection(
-            client, getattr(processor.image_processor, "max_soft_tokens", None)
+        soft_tokens = (
+            getattr(processor.image_processor, "max_soft_tokens", None)
+            if processor is not None
+            else args.max_soft_tokens
+        )
+        collection = (
+            open_images_collection(client, soft_tokens)
+            if needs_model
+            else client.get_or_create_collection(
+                name="images", metadata={"hnsw:space": "cosine"}
+            )
         )
     except ValueError as e:
+        client.close()
         parser.error(f"{e} Pass that --max_soft_tokens or use another --db_path.")
 
     migrate_legacy_db(args.db_path, collection)
@@ -493,5 +541,11 @@ if __name__ == "__main__":
             db_path_str=args.db_path,
             collection_obj=collection,
         )
-    else:
-        print("No action specified (--add, --update, or --delete_folder)")
+
+    if args.compact:
+        client, _ = compact_db(args.db_path, client=client)
+    client.close()
+
+
+if __name__ == "__main__":
+    main()

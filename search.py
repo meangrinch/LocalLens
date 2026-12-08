@@ -10,7 +10,7 @@ from device import get_best_device
 from index_store import (
     IndexStore,
     is_path_under_folder,
-    path_and_caption_from_result,
+    parse_chroma_id,
     query_filter_for_folder,
 )
 from model_utils import (
@@ -48,14 +48,16 @@ def query_files(collection, n_files: int, **query_kwargs) -> dict:
     and expands to `n_files * N_FRAMES` only when multi-frame duplicates truncate the page.
     """
     results = collection.query(n_results=n_files, **query_kwargs)
-    documents = results["documents"][0]
-    unique_docs = list(dict.fromkeys(documents))
-    if len(unique_docs) < n_files and len(documents) >= n_files:
+    ids = results["ids"][0]
+    media_ids = [parse_chroma_id(cid)[0] for cid in ids]
+    unique_ids = list(dict.fromkeys(media_ids))
+    if len(unique_ids) < n_files and len(ids) >= n_files:
         results = collection.query(n_results=n_files * N_FRAMES, **query_kwargs)
-        documents = results["documents"][0]
-        unique_docs = list(dict.fromkeys(documents))
-    nearest = set(unique_docs[:n_files])
-    keep = [i for i, doc in enumerate(documents) if doc in nearest]
+        ids = results["ids"][0]
+        media_ids = [parse_chroma_id(cid)[0] for cid in ids]
+        unique_ids = list(dict.fromkeys(media_ids))
+    nearest = set(unique_ids[:n_files])
+    keep = [i for i, mid in enumerate(media_ids) if mid in nearest]
     return {
         key: [[results[key][0][i] for i in keep]]
         for key in ("ids", "documents", "embeddings", "metadatas", "distances")
@@ -142,7 +144,8 @@ def search(
         )
         return [], ""
 
-    folder_filter = query_filter_for_folder(active_folder)
+    store = IndexStore(current_db_path)
+    folder_filter = query_filter_for_folder(active_folder, store)
 
     if text_query_present:
         print(f"Processing text query: '{query}'")
@@ -181,7 +184,7 @@ def search(
         try:
             query_kwargs = {
                 "query_embeddings": text_vec,
-                "include": ["documents", "embeddings", "metadatas"],
+                "include": ["embeddings"],
             }
             query_kwargs.update(folder_filter)
             query_results = query_files(
@@ -193,13 +196,13 @@ def search(
             return [], ""
 
         if (
-            query_results["documents"]
+            query_results["ids"]
             and query_results["embeddings"]
-            and query_results["documents"][0]
+            and query_results["ids"][0]
         ):
-            doc_paths_all = query_results["documents"][0]
-            metadatas_all = (query_results.get("metadatas") or [[]])[0] or []
-            candidates_count = len(doc_paths_all)
+            record_ids = query_results["ids"][0]
+            media_ids_all = [parse_chroma_id(cid)[0] for cid in record_ids]
+            candidates_count = len(record_ids)
             print(f"Processing {candidates_count} candidates from DB (Text)")
 
             batch_cos_sim = _cosine_similarities(
@@ -218,13 +221,21 @@ def search(
             passes_mask = scores >= logit_thresh_ui
             passing_indices = np.flatnonzero(passes_mask)
 
+            lookup_ids = (
+                list(dict.fromkeys(media_ids_all))
+                if verbose_ui
+                else list(dict.fromkeys(media_ids_all[idx] for idx in passing_indices))
+            )
+            records_by_id = store.get_media_by_ids(lookup_ids)
+
             temp_results = []
             for idx in passing_indices:
-                metadata = metadatas_all[idx] if idx < len(metadatas_all) else None
-                doc_path, caption = path_and_caption_from_result(
-                    doc_paths_all[idx], metadata
+                record = records_by_id.get(media_ids_all[idx])
+                if record is None:
+                    continue
+                temp_results.append(
+                    (record.path, record.relative_path, float(scores[idx]))
                 )
-                temp_results.append((doc_path, caption, float(scores[idx])))
 
             temp_results.sort(key=lambda x: x[2], reverse=True)
             for doc_path, caption, score in temp_results:
@@ -237,10 +248,8 @@ def search(
 
             if verbose_ui:
                 for i in range(candidates_count):
-                    metadata = metadatas_all[i] if i < len(metadatas_all) else None
-                    doc_path, _ = path_and_caption_from_result(
-                        doc_paths_all[i], metadata
-                    )
+                    record = records_by_id.get(media_ids_all[i])
+                    doc_path = record.path if record else media_ids_all[i]
                     cos_sim_val = float(batch_cos_sim[i])
                     score_val = float(scores[i])
                     status_char = "✓" if passes_mask[i] else "✗"
@@ -262,7 +271,7 @@ def search(
         try:
             query_kwargs = {
                 "query_embeddings": image_vec,
-                "include": ["documents", "embeddings", "metadatas"],
+                "include": ["embeddings"],
             }
             query_kwargs.update(folder_filter)
             query_results = query_files(
@@ -274,13 +283,13 @@ def search(
             return [], ""
 
         if (
-            query_results["documents"]
+            query_results["ids"]
             and query_results["embeddings"]
-            and query_results["documents"][0]
+            and query_results["ids"][0]
         ):
-            doc_paths_all = query_results["documents"][0]
-            metadatas_all = (query_results.get("metadatas") or [[]])[0] or []
-            candidates_count = len(doc_paths_all)
+            record_ids = query_results["ids"][0]
+            media_ids_all = [parse_chroma_id(cid)[0] for cid in record_ids]
+            candidates_count = len(record_ids)
             print(f"Processing {candidates_count} candidates from DB (Image)")
 
             batch_cos_sim = _cosine_similarities(
@@ -289,13 +298,21 @@ def search(
             passes_mask = batch_cos_sim >= image_only_cosine_thresh_ui
             passing_indices = np.flatnonzero(passes_mask)
 
+            lookup_ids = (
+                list(dict.fromkeys(media_ids_all))
+                if verbose_ui
+                else list(dict.fromkeys(media_ids_all[idx] for idx in passing_indices))
+            )
+            records_by_id = store.get_media_by_ids(lookup_ids)
+
             temp_results = []
             for idx in passing_indices:
-                metadata = metadatas_all[idx] if idx < len(metadatas_all) else None
-                doc_path, caption = path_and_caption_from_result(
-                    doc_paths_all[idx], metadata
+                record = records_by_id.get(media_ids_all[idx])
+                if record is None:
+                    continue
+                temp_results.append(
+                    (record.path, record.relative_path, float(batch_cos_sim[idx]))
                 )
-                temp_results.append((doc_path, caption, float(batch_cos_sim[idx])))
 
             temp_results.sort(key=lambda x: x[2], reverse=True)
 
@@ -312,12 +329,12 @@ def search(
                 else:
                     print(f"Missing: {doc_path}")
 
-            if verbose_ui and not gallery_images and doc_paths_all:
+            if verbose_ui and not gallery_images and record_ids:
                 print("No images passed the image cosine similarity threshold.")
                 for i in range(candidates_count):
-                    print(
-                        f"✗ {doc_paths_all[i]} (img_cos_sim: {float(batch_cos_sim[i]):.4f})"
-                    )
+                    record = records_by_id.get(media_ids_all[i])
+                    doc_path = record.path if record else media_ids_all[i]
+                    print(f"✗ {doc_path} (img_cos_sim: {float(batch_cos_sim[i]):.4f})")
 
     elif text_query_present and image_query_present:
         mode = "combined"
@@ -327,7 +344,7 @@ def search(
         try:
             text_query_kwargs = {
                 "query_embeddings": text_vec,
-                "include": ["documents", "embeddings", "metadatas"],
+                "include": ["embeddings"],
             }
             text_query_kwargs.update(folder_filter)
             text_query_results = query_files(
@@ -341,7 +358,7 @@ def search(
         try:
             image_query_kwargs = {
                 "query_embeddings": image_vec,
-                "include": ["documents", "embeddings", "metadatas"],
+                "include": ["embeddings"],
             }
             image_query_kwargs.update(folder_filter)
             image_query_results = query_files(
@@ -352,27 +369,34 @@ def search(
             gr.Warning(f"Error in combined search (image leg): {e}")
             return [], ""
 
-        candidate_paths: list[str] = []
-        candidate_captions: list[str] = []
+        candidate_media_ids: list[str] = []
         candidate_embeddings: list = []
         seen_record_ids: set[str] = set()
 
         for leg_results in (text_query_results, image_query_results):
-            if not (leg_results["documents"] and leg_results["documents"][0]):
+            if not (leg_results["ids"] and leg_results["ids"][0]):
                 continue
-            metadatas = (leg_results.get("metadatas") or [[]])[0] or []
             record_ids = leg_results["ids"][0]
             leg_embeddings = leg_results["embeddings"][0]
-            for i, doc_path in enumerate(leg_results["documents"][0]):
-                record_id = record_ids[i]
+            for i, record_id in enumerate(record_ids):
                 if record_id in seen_record_ids:
                     continue
                 seen_record_ids.add(record_id)
-                metadata = metadatas[i] if i < len(metadatas) else None
-                result_path, caption = path_and_caption_from_result(doc_path, metadata)
-                candidate_paths.append(result_path)
-                candidate_captions.append(caption)
+                candidate_media_ids.append(parse_chroma_id(record_id)[0])
                 candidate_embeddings.append(leg_embeddings[i])
+
+        records_by_id = store.get_media_by_ids(list(dict.fromkeys(candidate_media_ids)))
+        candidate_paths: list[str] = []
+        candidate_captions: list[str] = []
+        resolved_embeddings: list = []
+        for mid, emb in zip(candidate_media_ids, candidate_embeddings):
+            record = records_by_id.get(mid)
+            if record is None:
+                continue
+            candidate_paths.append(record.path)
+            candidate_captions.append(record.relative_path)
+            resolved_embeddings.append(emb)
+        candidate_embeddings = resolved_embeddings
 
         print(
             f"Processing {len(candidate_paths)} unique candidates from combined search."

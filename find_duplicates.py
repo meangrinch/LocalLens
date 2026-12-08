@@ -10,6 +10,7 @@ from index_store import (
     build_media_record,
     canonical_path,
     kept_frame_rows,
+    parse_chroma_id,
     path_key,
     scan_media_paths,
     write_media_embeddings,
@@ -31,14 +32,15 @@ def fetch_embeddings_from_db(
         try:
             res = collection.get(
                 where={"media_id": {"$in": batch_ids}},
-                include=["embeddings", "metadatas"],
+                include=["embeddings"],
             )
         except Exception as e:
             print(f"Warning: DB get failed for batch starting at {i}: {e}")
             continue
-        for meta, emb in zip(res["metadatas"], res["embeddings"]):
-            frames.setdefault(meta["media_id"], []).append(
-                (meta.get("frame", 0), np.asarray(emb, dtype=np.float32))
+        for chroma_id, emb in zip(res["ids"], res["embeddings"]):
+            media_id, frame = parse_chroma_id(chroma_id)
+            frames.setdefault(media_id, []).append(
+                (frame, np.asarray(emb, dtype=np.float32))
             )
     return {
         media_id: np.stack([emb for _, emb in sorted(rows, key=lambda r: r[0])])

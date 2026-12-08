@@ -53,6 +53,9 @@ from duplicate_ui import (
 from find_duplicates import filter_gallery_items
 from index_store import (
     IndexStore,
+    compact_db,
+    db_size_bytes,
+    format_bytes,
     migrate_legacy_db,
     open_images_collection,
     reveal_in_file_manager,
@@ -302,9 +305,13 @@ def track_model_download(progress: gr.Progress) -> None:
 def load_and_switch_model_db(
     selected_model_path: str,
     soft_tokens: int = DEFAULT_SOFT_TOKENS,
+    previous_chroma_client=None,
     progress=gr.Progress(track_tqdm=True),
 ):
     """Loads the selected model, its processor, and initializes/loads its specific ChromaDB."""
+    if previous_chroma_client is not None:
+        with contextlib.suppress(Exception):
+            previous_chroma_client.close()
     yield (
         None,
         None,
@@ -723,17 +730,68 @@ def handle_delete_folder_button_click(
     return read_indexed_folders(current_db_path)
 
 
+def handle_compact_db_button_click(
+    current_db_path: str | None,
+    active_chroma_client_state_val,
+    progress=gr.Progress(),
+):
+    if not current_db_path:
+        gr.Warning("No active model or DB path. Please select a model first.")
+        return active_chroma_client_state_val
+
+    progress(0, desc="Compacting database...")
+
+    def _on_progress(done: int, total: int):
+        if total > 0:
+            progress(
+                min(0.9, done / total * 0.9),
+                desc=f"Rebuilding index ({done:,}/{total:,})...",
+            )
+
+    try:
+        new_client, result = compact_db(
+            current_db_path,
+            client=active_chroma_client_state_val,
+            progress_callback=_on_progress,
+        )
+        progress(1, desc="Compaction completed.")
+        before_str = format_bytes(result.before_bytes)
+        after_str = format_bytes(result.after_bytes)
+        if result.saved_bytes > 0:
+            msg = f"Compacted database: {before_str} → {after_str} (saved {format_bytes(result.saved_bytes)})."
+        else:
+            msg = f"Database is already compact ({after_str})."
+        if result.dropped_orphans:
+            msg += f" Removed {result.dropped_orphans:,} orphaned entries."
+        gr.Info(msg)
+        return new_client
+    except Exception as e:
+        print(f"Error compacting database: {e}")
+        gr.Warning(f"Failed to compact database: {e}", title="Error")
+        progress(1, desc="Error.")
+        if getattr(active_chroma_client_state_val, "_closed", False):
+            with contextlib.suppress(Exception):
+                return chromadb.PersistentClient(path=current_db_path)
+        return active_chroma_client_state_val
+
+
 def render_index_summary(db_path: str | None):
     counts, total = IndexStore(db_path).folder_item_counts() if db_path else ([], 0)
+    size = db_size_bytes(db_path) if db_path else 0
     rows = "".join(
         f"<div class='index-row'><span class='index-path'>{html.escape(folder)}</span>"
         f"<span class='index-count'>{count:,}</span></div>"
         for folder, count in counts
     )
+    summary_info = (
+        f"{total:,} items total · {format_bytes(size)}"
+        if size > 0
+        else f"{total:,} items total"
+    )
     # Mirrors the title / info / input structure of the neighbouring Gradio inputs.
     return (
         "<span class='index-title'>Indexed Folders</span>"
-        f"<div class='index-info'>{total:,} items total</div>"
+        f"<div class='index-info'>{summary_info}</div>"
         f"<div class='index-list'>{rows}</div>"
     )
 
@@ -1001,6 +1059,7 @@ if __name__ == "__main__":
                     delete_folder_button = gr.Button(
                         "Remove Folder", variant="stop", min_width=50
                     )
+                    compact_db_button = gr.Button("Compact DB", min_width=50)
 
                 gr.Markdown("### Find Duplicates")
                 with gr.Accordion("Find Duplicates", open=False):
@@ -1298,7 +1357,7 @@ if __name__ == "__main__":
         for switch_event in (model_dropdown.change, soft_tokens_dropdown.change):
             switch_event(
                 fn=load_and_switch_model_db,
-                inputs=[model_dropdown, soft_tokens_dropdown],
+                inputs=[model_dropdown, soft_tokens_dropdown, chroma_client_state],
                 outputs=load_outputs,
                 show_progress="full",
             ).then(
@@ -1431,6 +1490,14 @@ if __name__ == "__main__":
             inputs=[delete_folder_dropdown, active_db_path_state, chroma_client_state],
             outputs=[indexed_folders_state, *folder_dropdowns],
             show_progress="full",
+        ).then(**refresh_index_summary)
+
+        compact_db_button.click(
+            fn=handle_compact_db_button_click,
+            inputs=[active_db_path_state, chroma_client_state],
+            outputs=[chroma_client_state],
+            show_progress="full",
+            show_progress_on=[index_summary],
         ).then(**refresh_index_summary)
 
         def run_find_duplicates_ui(*args, progress=gr.Progress(track_tqdm=True)):

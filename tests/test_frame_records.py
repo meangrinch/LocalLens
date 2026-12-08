@@ -10,6 +10,7 @@ from index_store import (
     IndexStore,
     build_media_record,
     open_images_collection,
+    parse_chroma_id,
     trash_and_delete_indexed_media,
     write_media_embeddings,
 )
@@ -33,8 +34,15 @@ def basis(*axes, dim=4):
 
 
 def stored(collection, record):
-    got = collection.get(where={"media_id": record.media_id}, include=["metadatas"])
-    return sorted(zip(got["ids"], (m["frame"] for m in got["metadatas"])))
+    got = collection.get(
+        where={"media_id": record.media_id}, include=["metadatas", "documents"]
+    )
+    assert all(doc is None for doc in got["documents"])
+    assert all(
+        meta == {"media_id": record.media_id, "folder_id": record.folder_id}
+        for meta in got["metadatas"]
+    )
+    return sorted((cid, parse_chroma_id(cid)[1]) for cid in got["ids"])
 
 
 def test_video_frames_become_separate_records(tmp_path, collection):
@@ -131,9 +139,12 @@ def test_invalidate_redecoded_stills_marks_rotated_and_multi_image_files(tmp_pat
 
 def test_index_refuses_an_image_detail_it_was_not_built_with(tmp_path):
     client = chromadb.PersistentClient(path=str(tmp_path))
-    open_images_collection(client, 140)
-    assert open_images_collection(client, 140).metadata["max_soft_tokens"] == 140
-    with pytest.raises(ValueError, match="max_soft_tokens=140"):
-        open_images_collection(client, 280)
-    with pytest.raises(ValueError):
-        open_images_collection(client, None)
+    try:
+        open_images_collection(client, 140)
+        assert open_images_collection(client, 140).metadata["max_soft_tokens"] == 140
+        with pytest.raises(ValueError, match="max_soft_tokens=140"):
+            open_images_collection(client, 280)
+        with pytest.raises(ValueError):
+            open_images_collection(client, None)
+    finally:
+        client.close()
